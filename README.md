@@ -28,8 +28,8 @@ How these were measured: the `tokens` row is one run of each tool's ledger over 
 ## Install
 
 ```bash
-git clone https://github.com/Tarang/cswap.git
-cd cswap
+git clone https://github.com/tastrofoundry/claude-swap.git
+cd claude-swap
 cargo install --path .
 ```
 
