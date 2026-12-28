@@ -1,0 +1,43 @@
+[package]
+name = "cswap"
+version = "0.2.0"
+edition = "2021"
+rust-version = "1.89"
+description = "Fast multi-account switcher for Claude Code: a single-binary Rust port of claude-swap"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/Tarang/cswap"
+keywords = ["claude", "claude-code", "cli", "account-switcher"]
+categories = ["command-line-utilities"]
+exclude = ["/.github"]
+
+[[bin]]
+name = "cswap"
+path = "src/main.rs"
+
+[dependencies]
+# preserve_order + arbitrary_precision: ~/.claude.json is rewritten on every
+# switch, so key order and number spelling must survive a round trip.
+serde_json = { version = "1", features = ["preserve_order", "arbitrary_precision"] }
+# TLS: rustls with its default provider, verifying against the OS trust
+# store so corporate proxies that re-sign traffic work as they do for other
+# native tools.
+ureq = { version = "3", default-features = false, features = ["rustls", "platform-verifier", "gzip"] }
+sha2 = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std"] }
+getrandom = "0.3"
+unicode-normalization = "0.1"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
