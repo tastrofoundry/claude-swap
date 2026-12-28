@@ -144,6 +144,15 @@ fn ahead(window: &Value, now: f64) -> bool {
     window["aheadOfPace"] == true && pct(window, now).is_some()
 }
 
+/// The mini `$$ 95%` of an account's spend, or None when it reports none.
+fn spend_mini(row: &Value, now: f64) -> Option<Line> {
+    let value = pct(&reading(row)["spend"], now)?;
+    let mut line = Line::default();
+    line.add(Muted, "$$ ");
+    line.add(Percentage(value, stale(row, now)), format!("{value:.0}%"));
+    Some(line)
+}
+
 fn compact_usage(row: &Value, now: f64, full: bool) -> Line {
     let mut line = Line::default();
     let data = reading(row);
@@ -185,6 +194,13 @@ fn compact_usage(row: &Value, now: f64, full: bool) -> Line {
             line.add(Rule, " · ");
         }
         line.add(Critical, format!("{name} (!)"));
+    }
+    // Spend ends the usage as its percentage alone (`$$ 95%`).
+    if let Some(spend) = spend_mini(row, now) {
+        if !line.0.is_empty() {
+            line.add(Rule, " · ");
+        }
+        line.0.extend(spend.0);
     }
     if line.0.is_empty() {
         line.add(Muted, "usage unknown");
@@ -370,6 +386,8 @@ impl View {
                 if !note.is_empty() {
                     stats.add(Muted, " · last known");
                 }
+            } else if let Some(spend) = spend_mini(row, now) {
+                stats.0.extend(spend.0);
             } else {
                 stats.add(Muted, "usage unknown");
             }
@@ -452,6 +470,77 @@ mod tests {
         assert!(plain(&ranked[1]).contains("(line 50%)"));
         v.weekly = Some(55.);
         assert!(plain(&v.candidates(80, 2)[0]).contains("one"));
+    }
+
+    fn spend(pct: f64, now: f64) -> Value {
+        // A monthly budget `pct` percent used, with a reset still to come.
+        json!({"used": pct, "limit": 100.0, "pct": pct, "currency": "USD", "resets_at": timefmt::iso_z(now + 9. * 86400.)})
+    }
+
+    fn usage_with(api: Value, now: f64) -> Value {
+        display::usage_json(&api, Some(now), now)
+    }
+
+    #[test]
+    fn spend_percentage_ends_the_compact_usage() {
+        let now = timefmt::now_epoch();
+        let reset = timefmt::iso_z(now + 3600.);
+        let cases: [(Value, &str); 4] = [
+            (
+                json!({"five_hour": {"pct": 30., "resets_at": reset}, "seven_day": {"pct": 50., "resets_at": reset}, "spend": spend(95., now)}),
+                "5h 30% · 7d 50% · $$ 95%",
+            ),
+            (
+                json!({"five_hour": {"pct": 30., "resets_at": reset}, "scoped": [{"name": "Fable", "pct": 100., "resets_at": reset}], "spend": spend(95., now)}),
+                "5h 30% · Fable (!) · $$ 95%",
+            ),
+            (json!({"spend": spend(95., now)}), "$$ 95%"),
+            (json!({"spend": spend(100., now)}), "$$ 100%"),
+        ];
+        for (api, usage) in cases {
+            let row = json!({"number": 1, "email": "one@example.com", "usage": usage_with(api, now)});
+            let text = plain(&compact_usage(&row, now, true).render(240));
+            assert_eq!(text.trim(), usage);
+            assert!(!plain(&mini(&row, 110)).contains("usage unknown"));
+        }
+    }
+
+    #[test]
+    fn stale_spend_percentage_is_dimmed() {
+        let now = timefmt::now_epoch();
+        let row = json!({
+            "number": 1, "email": "one@example.com",
+            "usage": usage_with(json!({"spend": spend(95., now)}), now),
+            "usageFetchedAt": timefmt::iso_z(now - crate::usage_store::STALE_OK_S - 1.),
+        });
+        let line = spend_mini(&row, now).unwrap();
+        assert!(
+            line.0.iter().any(|(tone, s)| s == "95%" && matches!(tone, Tone::Percentage(_, true))),
+            "{:?}",
+            line.0.iter().map(|(_, s)| s.as_str()).collect::<Vec<_>>()
+        );
+    }
+
+    #[test]
+    fn candidates_show_the_spend_of_a_budget_only_account() {
+        let now = timefmt::now_epoch();
+        let mut v = View::new(Mode::Preview, 90.);
+        v.rows = vec![
+            json!({"number": 1, "email": "user1@example.com", "active": true, "rotationUsage": {"five_hour": {"pct": 10}}}),
+            json!({
+                "number": 2, "email": "user2@example.com", "rotationUsage": {},
+                "usage": usage_with(json!({"spend": spend(95., now)}), now),
+            }),
+            json!({
+                "number": 3, "email": "user3@example.com",
+                "rotationUsage": {"five_hour": {"pct": 42}, "seven_day": {"pct": 10}},
+                "usage": usage_with(json!({"spend": spend(60., now)}), now),
+            }),
+        ];
+        let ranked: Vec<String> = v.candidates(100, 3).iter().map(|l| plain(l)).collect();
+        // Ranked last, as an account without a binding window is.
+        assert!(ranked[0].trim_end().ends_with("user3@example.com  5h  42% used"), "{ranked:?}");
+        assert!(ranked[1].trim_end().ends_with("user2@example.com  $$ 95%"), "{ranked:?}");
     }
 
     #[test]

@@ -219,13 +219,19 @@ fn foreign_verdict(app: &App, roster: &Roster, owner: &str, live: &str) -> (Outg
 /// The order is load-bearing. Ids naming another slot beat a remembered
 /// "not this slot's" verdict, so the owner's backup can still move on; that
 /// verdict in turn beats ids naming the outgoing slot; and a stored copy in
-/// a slot that records no uuid beats "ruled out, so alien".
+/// a slot that records no uuid beats "ruled out, so alien". Only a login
+/// that no other slot stores, and that the ids do not rule this slot out
+/// for, can be `OwnRotated` on the stamps
+/// ([`creds::live_is_newer_generation`]); one without ids that fails that
+/// test here and passes it for another slot is that slot's `Foreign`,
+/// unless a lookup in this process ruled that slot out.
 fn verdict_without_lookup(
     app: &App,
     roster: &Roster,
     current: &str,
     current_email: &str,
     live: &str,
+    backup: &str,
 ) -> (Outgoing, Option<String>) {
     let ids = creds::login_account_ids(live);
     let owner = ids.as_ref().and_then(|(account, org)| roster.slot_for_login_ids(account, org));
@@ -239,11 +245,33 @@ fn verdict_without_lookup(
         return (Outgoing::OwnRotated, None);
     }
     let (kind, slot) = verdict_without_identity(app, roster, current, live);
-    if kind == Outgoing::Unresolved {
-        if let Some((account, org)) = &ids {
-            if roster.login_ids_fit(current, account, org) == Some(false) {
-                return (Outgoing::Alien, None);
-            }
+    if kind != Outgoing::Unresolved {
+        return (kind, slot);
+    }
+    if let Some((account, org)) = &ids {
+        if roster.login_ids_fit(current, account, org) == Some(false) {
+            return (Outgoing::Alien, None);
+        }
+    }
+    // Last: the stamps are weaker evidence than any answer above.
+    let Some(live_oauth) = creds::extract_oauth_data(live) else { return (kind, slot) };
+    let mut reads: std::collections::HashMap<String, (String, bool)> = std::collections::HashMap::new();
+    for num in roster.numbers() {
+        let read = if num == current {
+            (backup.to_string(), false)
+        } else {
+            app.store.read_backup_ex(&num, &roster.email(&num))
+        };
+        reads.insert(num, read);
+    }
+    let others: Vec<(&str, bool)> =
+        reads.iter().filter(|(num, _)| num.as_str() != current).map(|(_, (b, u))| (b.as_str(), *u)).collect();
+    if creds::live_is_newer_generation(&live_oauth, backup, &others) {
+        return (Outgoing::OwnRotated, None);
+    }
+    if ids.is_none() {
+        if let Some(named) = app.stamp_slot(roster, live, &reads, Some(current)) {
+            return (Outgoing::Foreign, Some(named));
         }
     }
     (kind, slot)
@@ -252,8 +280,9 @@ fn verdict_without_lookup(
 /// Advance the owning slot's backup when the displaced live login is its
 /// newer generation. Returns whether the backup was written.
 ///
-/// A `Foreign` verdict is uuid-positive ownership by `owner`, whose stored
-/// lineage differs. Ownership alone never licenses a write: the live bytes
+/// A `Foreign` verdict says the login is `owner`'s — by a lookup, its
+/// account ids, or, when the ids are absent, the stamps — and that slot's
+/// stored lineage differs. Ownership alone never licenses a write: the live bytes
 /// could be an older generation, or another machine's. The generation order
 /// supplies the missing half: `expiresAt` moves forward on every refresh and
 /// every login, so when the live access token was issued after the stored
@@ -324,7 +353,7 @@ fn attribute_live_credential(
     }
     let resolved = match (&provenance.resolved, provenance.live.as_deref() == Some(live)) {
         (Some(resolved), true) => resolved,
-        _ => return verdict_without_lookup(app, roster, current, current_email, live),
+        _ => return verdict_without_lookup(app, roster, current, current_email, live, &backup),
     };
     let r_email = resolved.email.clone().unwrap_or_default();
     let r_org = resolved.organization_uuid.clone().unwrap_or_default();

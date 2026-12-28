@@ -1030,6 +1030,26 @@ fn setup_session(
             (Some("invalid_grant" | "no_refresh_token" | "wrong-account"), _) => {
                 return Err(Error::Session(format!("Account-{num} needs a new login. Run cswap login {num}.")))
             }
+            // Launching on the stored login could spend a grant an earlier
+            // refresh already consumed, so these stop the launch instead of
+            // continuing with a warning like the failures below.
+            (Some("stash-unreadable"), _) => {
+                return Err(Error::Session(format!(
+                    "Account-{num}: the stored login may be spent: a login set aside by an earlier refresh may be \
+                     waiting, and that login or the list of them cannot be read. Make the .unclaimed-* files in {} \
+                     readable, then retry. Only for a login that stays unreadable, or a list \
+                     (.unclaimed-manifest.json) that is damaged: `cswap unclaimed` lists the entries, and `cswap \
+                     unclaimed --purge ID` removes one and drops the login saved in it. One purge is enough to \
+                     clear a damaged list.",
+                    app.paths.credentials_dir.display()
+                )))
+            }
+            (Some("stash-write-failed"), _) => {
+                return Err(Error::Session(format!(
+                    "Account-{num}: the stored login is spent, and the refreshed one could not be written back. \
+                     Fix the storage failure, then retry."
+                )))
+            }
             (Some(_), false) => style::warning(&format!(
                 "Could not refresh the token for Account-{num}; continuing with the stored credentials."
             )),

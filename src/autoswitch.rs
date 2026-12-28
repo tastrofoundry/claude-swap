@@ -161,6 +161,13 @@ pub struct Engine<'a> {
     hits: Object,
     /// Refusals logged before this moment belong to a previous login.
     attribution_floor: f64,
+    /// Fingerprint of the login the last freshen judged, for the record of
+    /// a refusal: the successor it produced, or the spent login the slot
+    /// still holds when that successor could only be set aside.
+    refused_fp: Option<String>,
+    /// Fingerprint of a set-aside successor the last freshen judged, which
+    /// a later pass may adopt into the slot with no identity to check.
+    set_aside_fp: Option<String>,
 }
 
 // A closed output pipe should stop the engine between switches, without
@@ -235,6 +242,8 @@ impl<'a> Engine<'a> {
             pending_hits: Vec::new(),
             hits: Object::new(),
             attribution_floor: f64::INFINITY,
+            refused_fp: None,
+            set_aside_fp: None,
         }
         .with_limit_watch()
     }
@@ -427,12 +436,26 @@ impl<'a> Engine<'a> {
         creds::credential_fingerprint(&self.app.store.read_backup(num, &roster.email(num)))
     }
 
-    fn quarantine(&self, roster: &Roster, num: &str, reason: &str) {
+    fn quarantine(
+        &self,
+        roster: &Roster,
+        num: &str,
+        reason: &str,
+        fingerprint: Option<String>,
+        set_aside: Option<String>,
+    ) {
         let email = roster.email(num);
-        let fingerprint = self.stored_fingerprint(roster, num);
-        let entry = json!({
+        // The freshen's own record wins: the store may be unreadable now,
+        // or hold the spent login while the refused one sits in the stash.
+        let fingerprint = fingerprint.or_else(|| self.stored_fingerprint(roster, num));
+        let mut entry = json!({
             "email": email, "reason": reason, "at": timefmt::timestamp(), "refreshTokenFingerprint": fingerprint,
         });
+        if let Some(set_aside) = set_aside {
+            if let Some(obj) = entry.as_object_mut() {
+                obj.insert("setAsideFingerprint".into(), json!(set_aside));
+            }
+        }
         let key = num.to_string();
         if let Err(e) = self.update_state(|state| {
             let mut q = state.get("quarantine").and_then(Value::as_object).cloned().unwrap_or_default();
@@ -458,10 +481,13 @@ impl<'a> Engine<'a> {
             let email = roster.email(num);
             if email.is_empty() || email != stored_email {
                 released.push((num.clone(), stored_email.to_string(), "account-replaced"));
-            } else if self
-                .stored_fingerprint(roster, num)
-                .is_some_and(|fp| Some(fp.as_str()) != entry.get("refreshTokenFingerprint").and_then(Value::as_str))
-            {
+            } else if self.stored_fingerprint(roster, num).is_some_and(|fp| {
+                let recorded = entry.get("refreshTokenFingerprint").and_then(Value::as_str);
+                let set_aside = entry.get("setAsideFingerprint").and_then(Value::as_str);
+                // Still a refused login — the one in the slot, or the
+                // set-aside one since adopted into it — stays quarantined.
+                Some(fp.as_str()) != recorded && Some(fp.as_str()) != set_aside.or(recorded)
+            }) {
                 released.push((num.clone(), email, "credentials-replaced"));
             }
         }
@@ -1014,8 +1040,29 @@ impl<'a> Engine<'a> {
 
     // -- freshen and switch ---------------------------------------------------------
 
+    /// Whether the account a refresh reply names is not this slot's: a
+    /// different organization whenever both sides record one (compared
+    /// first), else a different account uuid.
+    fn token_identity_conflicts(roster: &Roster, num: &str, account: &crate::oauth::Identity) -> bool {
+        let slot_org = roster.org_uuid(num);
+        let slot_uuid = roster.uuid(num);
+        match account.organization_uuid.as_deref() {
+            Some(org) if !org.is_empty() && !slot_org.is_empty() => org != slot_org,
+            _ => !slot_uuid.is_empty() && !account.uuid.is_empty() && account.uuid != slot_uuid,
+        }
+    }
+
     /// Make sure the target's stored token will work once it is live.
-    fn freshen(&self, roster: &Roster, num: &str) -> String {
+    ///
+    /// Returns `"ok"`, `"invalid_grant"` (dead lineage — quarantine),
+    /// `"identity-conflict"` (alive but authenticates as a different
+    /// account: quarantine, do not activate, also when the gate could only
+    /// set the new token aside), a systemic gate kind, `"transient"`
+    /// (network trouble — try again next tick), `"skip-live-session"` or
+    /// `"skip-live-login"`.
+    fn freshen(&mut self, roster: &Roster, num: &str) -> String {
+        self.refused_fp = None;
+        self.set_aside_fp = None;
         if roster.is_api_key(num) {
             return "ok".into();
         }
@@ -1037,26 +1084,43 @@ impl<'a> Engine<'a> {
             _ => return "ok".into(),
         }
         let outcome = refresh::consume_backup_grant(self.app, num, &email, &stored);
+        self.freshen_outcome(roster, num, &outcome)
+    }
+
+    /// Judge a freshen's gate outcome. Split out so the judgement can be
+    /// exercised without spending a grant.
+    fn freshen_outcome(&mut self, roster: &Roster, num: &str, outcome: &crate::oauth::RefreshOutcome) -> String {
+        self.refused_fp = outcome
+            .credentials
+            .as_deref()
+            .and_then(creds::credential_fingerprint)
+            .or_else(|| outcome.consumed_fp.clone());
+        if outcome.error.is_some() && outcome.token_account.is_some() {
+            // Set aside: the slot keeps the spent login, and the pass that
+            // adopts the new one gets no account to judge. Both are
+            // recorded, from the outcome, as the store may be unreadable.
+            self.set_aside_fp = self.refused_fp.take();
+            self.refused_fp.clone_from(&outcome.consumed_fp);
+        }
+        if outcome.token_account.as_ref().is_some_and(|account| Self::token_identity_conflicts(roster, num, account)) {
+            // The slot's login, stored or still to be adopted, authenticates
+            // as a *different* account: activating it would put the user on
+            // the wrong account with every gauge reading normal. Not a
+            // viable target; the caller quarantines it (released once the
+            // slot holds its own account's login again).
+            return "identity-conflict".into();
+        }
         match (outcome.credentials.is_some(), outcome.error.as_deref()) {
-            (true, None) => {
-                if let Some(account) = &outcome.token_account {
-                    let slot_org = roster.org_uuid(num);
-                    let slot_uuid = roster.uuid(num);
-                    let conflict = match account.organization_uuid.as_deref() {
-                        Some(org) if !org.is_empty() && !slot_org.is_empty() => org != slot_org,
-                        _ => !slot_uuid.is_empty() && !account.uuid.is_empty() && account.uuid != slot_uuid,
-                    };
-                    if conflict {
-                        return "identity-conflict".into();
-                    }
-                }
-                "ok".into()
-            }
+            (true, None) => "ok".into(),
             (_, Some("invalid_grant" | "no_refresh_token")) => "invalid_grant".into(),
             (_, Some("live-login")) => "skip-live-login".into(),
-            (_, Some(kind @ ("store-unmirrored" | "invalid_client" | "stash-unreadable" | "consume-busy"))) => {
-                kind.into()
-            }
+            (
+                _,
+                Some(
+                    kind @ ("store-unmirrored" | "invalid_client" | "stash-unreadable" | "stash-write-failed"
+                    | "consume-busy"),
+                ),
+            ) => kind.into(),
             _ => "transient".into(),
         }
     }
@@ -1157,28 +1221,50 @@ impl<'a> Engine<'a> {
 
     // -- the tick -------------------------------------------------------------------
 
+    /// Take (or retake) the LIVE lock: only one live engine per machine,
+    /// since at-limit and failover switches skip the cooldown and a second
+    /// engine would undo the first's switch. A held lock puts this engine
+    /// on standby — switching nothing, announced once — until a later tick
+    /// finds it free and promotes. `Some(outcome)` ends the tick. The OS
+    /// drops the lock of a killed holder.
+    fn try_live(&mut self) -> Option<Outcome> {
+        if self.dry_run || self.live_lock.is_some() {
+            return None;
+        }
+        match FileLock::acquire_timeout(&self.app.paths.root.join(".auto-live.lock"), Duration::ZERO) {
+            Ok(Some(lock)) => {
+                self.live_lock = Some(lock);
+                if self.standby {
+                    self.standby = false;
+                    let mut fields = Object::new();
+                    fields
+                        .insert("message".into(), json!("the LIVE auto-switch lock is free: this engine is now LIVE"));
+                    self.emit("config-warning", fields);
+                }
+                None
+            }
+            Ok(None) => {
+                if !self.standby {
+                    self.standby = true;
+                    self.no_switch("standby", "another auto-switch engine is live");
+                }
+                Some(Outcome::Blocked)
+            }
+            Err(e) => {
+                self.error(&e.to_string(), true);
+                Some(Outcome::Error)
+            }
+        }
+    }
+
     /// One check-and-switch pass. Never fails: an error becomes an `error`
     /// event and `Outcome::Error`.
     pub fn tick(&mut self) -> Outcome {
         self.sleep_until = None;
         self.blocked_wait_long = false;
         self.idle_hold_slow = false;
-        if !self.dry_run && self.live_lock.is_none() {
-            match FileLock::acquire_timeout(&self.app.paths.root.join(".auto-live.lock"), Duration::ZERO) {
-                Ok(Some(lock)) => {
-                    self.live_lock = Some(lock);
-                    self.standby = false;
-                }
-                Ok(None) => {
-                    self.standby = true;
-                    self.no_switch("standby", "another auto-switch engine is live");
-                    return Outcome::Blocked;
-                }
-                Err(e) => {
-                    self.error(&e.to_string(), true);
-                    return Outcome::Error;
-                }
-            }
+        if let Some(outcome) = self.try_live() {
+            return outcome;
         }
         let outcome = match self.tick_inner() {
             Ok(outcome) => outcome,
@@ -1498,13 +1584,17 @@ impl<'a> Engine<'a> {
         let left = (active.headroom, active.recovery_ts(true, decided_now));
         let mut transient = false;
         let mut systemic: Option<&'static str> = None;
-        const SYSTEMIC: [(&str, &str); 4] = [
+        const SYSTEMIC: [(&str, &str); 5] = [
             ("store-unmirrored", "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or run cswap from a normal shell"),
             ("invalid_client", "cswap's OAuth client was rejected — systemic, not this account"),
             (
                 "stash-unreadable",
                 "a stashed successor is unreadable — unlock the keychain or fix the file, then retry; `cswap \
                  unclaimed` inspects it",
+            ),
+            (
+                "stash-write-failed",
+                "a set-aside refreshed login could not be written back; fix the storage failure, then retry",
             ),
             ("consume-busy", "another cswap surface holds the slot — retries next pass"),
         ];
@@ -1532,8 +1622,14 @@ impl<'a> Engine<'a> {
             }
             match self.freshen(&roster, target).as_str() {
                 "ok" => return Ok(self.perform(&roster, trigger, &current, target, left, decided_now)),
-                "identity-conflict" => self.quarantine(&roster, target, "identity-conflict"),
-                "invalid_grant" => self.quarantine(&roster, target, "invalid_grant"),
+                "identity-conflict" => self.quarantine(
+                    &roster,
+                    target,
+                    "identity-conflict",
+                    self.refused_fp.clone(),
+                    self.set_aside_fp.clone(),
+                ),
+                "invalid_grant" => self.quarantine(&roster, target, "invalid_grant", self.refused_fp.clone(), None),
                 "transient" => transient = true,
                 "skip-live-session" | "skip-live-login" => {}
                 status => {
@@ -1690,14 +1786,18 @@ impl<'a> Engine<'a> {
         #[cfg(unix)]
         let mut events = crate::terminal::Events::new().ok();
         install_signal_handlers();
+        // Settle LIVE vs standby before the banner says which this is; the
+        // first tick then finds the lock already held (or retries).
+        let _ = self.try_live();
         if !self.json {
             let weekly = self.settings.weekly_threshold.map(|w| format!(", weekly {}%", fmt_g(w))).unwrap_or_default();
             write_event(format_args!(
                 "{}",
                 dimmed(&format!(
-                    "Auto-switch running: threshold {}%{weekly}, every {:.0}s{} — Ctrl-C to stop",
+                    "Auto-switch running: threshold {}%{weekly}, every {:.0}s{}{} — Ctrl-C to stop",
                     fmt_g(self.settings.threshold),
                     self.settings.interval_seconds,
+                    if self.standby { " (standby)" } else { "" },
                     if self.dry_run { " (dry-run)" } else { "" }
                 ))
             ));
@@ -2050,5 +2150,136 @@ mod tests {
         assert_eq!(Engine::earliest_recovery(&both, &[], now), Some(now + 600.0));
         let unknown = HashMap::from([("1".to_string(), spent(Some(600.0))), ("2".to_string(), spent(None))]);
         assert_eq!(Engine::earliest_recovery(&unknown, &[], now), None);
+    }
+
+    fn roster_slot_two() -> Roster {
+        let mut roster = Roster::empty();
+        roster
+            .accounts_mut()
+            .insert("2".into(), json!({"email": "b@example.com", "uuid": "uuid-2", "organizationUuid": ""}));
+        roster
+    }
+
+    fn login(token: &str) -> String {
+        json!({"claudeAiOauth": {
+            "accessToken": format!("sk-{token}"), "refreshToken": format!("rt-{token}"),
+            "expiresAt": 99_999_999_999_000i64, "accountUuid": "uuid-2",
+        }})
+        .to_string()
+    }
+
+    fn other_account() -> crate::oauth::Identity {
+        crate::oauth::Identity {
+            uuid: "uuid-somebody-else".into(),
+            email: Some("z@example.com".into()),
+            organization_uuid: Some(String::new()),
+        }
+    }
+
+    #[test]
+    fn a_set_aside_token_of_another_account_is_judged_at_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut engine = engine_with(&app, "best");
+        let roster = roster_slot_two();
+        let spent = login("2");
+        let renewed = login("2f");
+
+        // Saved in the slot: the reply already names another account.
+        let outcome = crate::oauth::RefreshOutcome {
+            credentials: Some(renewed.clone()),
+            token_account: Some(other_account()),
+            consumed_fp: creds::credential_fingerprint(&spent),
+            ..Default::default()
+        };
+        assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "identity-conflict");
+        assert_eq!(engine.refused_fp, creds::credential_fingerprint(&renewed));
+        assert_eq!(engine.set_aside_fp, None);
+
+        // Set aside (the save failed, so the gate kept the successor out of
+        // the slot): still judged now, and both logins are named — the
+        // spent one in the slot, the refused one waiting to be adopted.
+        let mut engine = engine_with(&app, "best");
+        let outcome = crate::oauth::RefreshOutcome {
+            credentials: Some(renewed.clone()),
+            error: Some("transient".into()),
+            token_account: Some(other_account()),
+            consumed_fp: creds::credential_fingerprint(&spent),
+            stashed: true,
+        };
+        assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "identity-conflict");
+        assert_eq!(engine.refused_fp, creds::credential_fingerprint(&spent));
+        assert_eq!(engine.set_aside_fp, creds::credential_fingerprint(&renewed));
+
+        // The slot's own account, set aside: no conflict, the gate's error
+        // stands as it was.
+        let mut engine = engine_with(&app, "best");
+        let outcome = crate::oauth::RefreshOutcome {
+            token_account: Some(crate::oauth::Identity {
+                uuid: "uuid-2".into(),
+                email: Some("b@example.com".into()),
+                organization_uuid: Some(String::new()),
+            }),
+            ..outcome
+        };
+        assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "transient");
+    }
+
+    #[test]
+    fn a_failed_write_back_is_not_reported_as_network_trouble() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut engine = engine_with(&app, "best");
+        let roster = roster_slot_two();
+        let outcome = crate::oauth::RefreshOutcome::failed("stash-write-failed");
+        assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "stash-write-failed");
+    }
+
+    #[test]
+    fn a_set_aside_quarantine_holds_when_the_token_reaches_the_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let engine = engine_with(&app, "best");
+        let roster = roster_slot_two();
+        let spent = login("2");
+        let renewed = login("2f");
+        app.write_account_credentials("2", "b@example.com", &spent).unwrap();
+        engine.quarantine(
+            &roster,
+            "2",
+            "identity-conflict",
+            creds::credential_fingerprint(&spent),
+            creds::credential_fingerprint(&renewed),
+        );
+        let state = engine.read_state();
+        let entry = &state["quarantine"]["2"];
+        assert_eq!(entry["reason"], "identity-conflict");
+        assert_eq!(entry["setAsideFingerprint"], json!(creds::credential_fingerprint(&renewed).unwrap()));
+
+        // A later pass adopts the set-aside token into the slot: still the
+        // refused login, so the quarantine holds.
+        app.write_account_credentials("2", "b@example.com", &renewed).unwrap();
+        engine.release_recovered_quarantines(&roster, &engine.read_state());
+        assert!(engine.read_state()["quarantine"].get("2").is_some(), "{:?}", engine.read_state());
+
+        // A new sign-in stored in the slot releases it.
+        app.write_account_credentials("2", "b@example.com", &login("2b")).unwrap();
+        engine.release_recovered_quarantines(&roster, &engine.read_state());
+        assert!(engine.read_state().get("quarantine").is_none(), "{:?}", engine.read_state());
+    }
+
+    #[test]
+    fn only_one_engine_is_live_and_standby_promotes() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut first = Engine::new(&app, AutoSettings::from(&app.settings), false, true);
+        let mut second = Engine::new(&app, AutoSettings::from(&app.settings), false, true);
+        assert_eq!(first.try_live(), None);
+        assert_eq!(second.try_live(), Some(Outcome::Blocked));
+        assert!(second.standby);
+        // The holder goes away (its lock drops with it): standby takes over.
+        first.live_lock = None;
+        assert_eq!(second.try_live(), None);
+        assert!(!second.standby);
     }
 }

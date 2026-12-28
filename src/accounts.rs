@@ -153,6 +153,33 @@ fn reject_foreign_capture(credentials: &str, identity: &LiveIdentity) -> Result<
     )))
 }
 
+/// Refuse when the live login moved since it was verified: the credential
+/// rotated, or the config now names another account. Asked after the
+/// network ownership check, and again under the lock before writing,
+/// because a switch can land before the lock is taken.
+fn reject_drift_since_verify(app: &App, identity: &LiveIdentity, credentials: &str) -> Result<()> {
+    if let Ok(Some(now)) = app.read_capture_credentials() {
+        if !now.is_empty() && creds::credential_fingerprint(&now) != creds::credential_fingerprint(credentials) {
+            return Err(Error::Config(
+                "The stored credential rotated while it was being verified. Nothing was changed. \
+                 Registering the pre-rotation generation would hand the slot a credential the server \
+                 has already retired. Re-run when no refresh is in flight."
+                    .into(),
+            ));
+        }
+    }
+    let now = app.live_identity();
+    if now.as_ref() != Some(identity) {
+        return Err(Error::Config(format!(
+            "The active account changed while {} was being verified (now {}). Nothing was changed. \
+             Re-run when no other login is in flight.",
+            identity.email,
+            now.map(|i| i.email).unwrap_or_else(|| "unknown".into())
+        )));
+    }
+    Ok(())
+}
+
 /// Read and vet the live credential for capture into a slot.
 fn capture(app: &App, identity: &LiveIdentity) -> Result<(String, String)> {
     let credentials = app
@@ -170,29 +197,63 @@ fn capture(app: &App, identity: &LiveIdentity) -> Result<(String, String)> {
     reject_foreign_capture(&credentials, identity)?;
     // The ownership check went over the network: make sure neither the
     // credential nor the identity moved underneath it.
-    if let Ok(Some(now)) = app.read_capture_credentials() {
-        if !now.is_empty() && creds::credential_fingerprint(&now) != creds::credential_fingerprint(&credentials) {
-            return Err(Error::Config(
-                "The stored credential rotated while it was being verified. Nothing was changed. \
-                 Registering the pre-rotation generation would hand the slot a credential the server \
-                 has already retired. Re-run when no refresh is in flight."
-                    .into(),
-            ));
-        }
-    }
+    reject_drift_since_verify(app, identity, &credentials)?;
     let config = fsutil::read_optional_string(&app.config_path())
         .map_err(|e| Error::Config(format!("Could not read the Claude config: {e}")))?
         .ok_or_else(|| Error::Config("Claude config file not found".into()))?;
-    let now = app.live_identity();
-    if now.as_ref() != Some(identity) {
-        return Err(Error::Config(format!(
-            "The active account changed while {} was being verified (now {}). Nothing was changed. \
-             Re-run when no other login is in flight.",
-            identity.email,
-            now.map(|i| i.email).unwrap_or_else(|| "unknown".into())
-        )));
-    }
     Ok((credentials, config))
+}
+
+/// Refuse when slot `num` no longer holds what it did in `then`.
+///
+/// `then` is the account list a command asked or decided from, `now` the
+/// one it read under the lock. A slot's account is its email, organisation
+/// and uuid, so a slot that was swapped, emptied or filled since is refused
+/// before anything is written. A uuid one side does not record (it can be
+/// filled in later) is no difference.
+fn slot_field<'r>(roster: Option<&'r Roster>, num: &str, key: &str) -> &'r str {
+    roster.and_then(|r| r.account(num)).map_or("", |r| jsonio::get_str(r, key))
+}
+
+fn reject_changed_slot(then: Option<&Roster>, now: &Roster, num: &str) -> Result<()> {
+    let same_login =
+        ["email", "organizationUuid"].iter().all(|k| slot_field(then, num, k) == slot_field(Some(now), num, k));
+    let uuids = [slot_field(then, num, "uuid").trim(), slot_field(Some(now), num, "uuid").trim()];
+    if same_login && (uuids.iter().any(|u| u.is_empty()) || uuids[0] == uuids[1]) {
+        return Ok(());
+    }
+    // Two organizations under one email can share a name.
+    let org_name = |roster: Option<&Roster>| -> String {
+        let name = slot_field(roster, num, "organizationName");
+        if name.is_empty() {
+            "personal".to_string()
+        } else {
+            name.to_string()
+        }
+    };
+    let one_name =
+        slot_field(then, num, "email") == slot_field(Some(now), num, "email") && org_name(then) == org_name(Some(now));
+    let named = |roster: Option<&Roster>| -> String {
+        let Some(record) = roster.and_then(|r| r.account(num)) else { return "no account".to_string() };
+        let email = jsonio::get_str(record, "email");
+        let org = jsonio::get_str(record, "organizationUuid");
+        let tag = roster.map_or_else(String::new, |r| r.display_tag(num));
+        // An id is named when nothing else tells the two apart.
+        let which = if same_login {
+            format!(" (account id {})", jsonio::get_str(record, "uuid"))
+        } else if one_name && !org.is_empty() {
+            format!(" (organization id {org})")
+        } else {
+            String::new()
+        };
+        format!("{email} [{tag}]{which}")
+    };
+    Err(Error::Config(format!(
+        "Slot {num} now holds {}; it held {} when this command read it. This command changed nothing; run it \
+         again.",
+        named(Some(now)),
+        named(then)
+    )))
 }
 
 /// `cswap add [--slot N] [--alias NAME]`: save the login Claude Code is
@@ -207,7 +268,39 @@ pub fn add_account(app: &App, slot: Option<i64>, assume_yes: bool, alias: Option
     if slot.is_some_and(|s| s < 1) {
         return Err(Error::Config("Slot number must be >= 1".into()));
     }
-    // The ownership check talks to the network, so it runs before the lock.
+    // Ask before anything is written, and without the lock: the locked part
+    // below reads the list again and refuses when a slot the question was
+    // about has changed. `listed` is the list the `--slot` question is made
+    // from; without `--slot` no question is asked and the slot is chosen
+    // under the lock, from the list as it is when it writes.
+    let at_start = app.roster()?;
+    let listed = if slot.is_some() { at_start.clone() } else { None };
+    if let (Some(slot_n), Some(listed)) = (slot, &listed) {
+        let num = slot_n.to_string();
+        let listed_existing = listed.find_slot(&identity.email, &identity.org_uuid);
+        if !assume_yes && !confirm_move(listed, listed_existing.as_deref().filter(|old| *old != num), &num) {
+            crate::out!("{}", dimmed("Cancelled"));
+            return Ok(());
+        }
+        if let Some(record) = listed.account(&num) {
+            let same = jsonio::get_str(record, "email") == identity.email
+                && jsonio::get_str(record, "organizationUuid") == identity.org_uuid;
+            if !same {
+                style::warning(&format!("Slot {num} already occupied"));
+                crate::out!("{} {}", listed.email(&num), tag(listed, &num));
+                if !assume_yes {
+                    let answer =
+                        style::prompt(&format!("Overwrite slot {num}? [y/N] ")).unwrap_or_default().to_lowercase();
+                    if answer != "y" && answer != "yes" {
+                        crate::out!("{}", dimmed("Cancelled"));
+                        return Ok(());
+                    }
+                }
+            }
+        }
+    }
+    // Read the live login before the lock: the ownership check asks the
+    // network.
     let (credentials, config) = capture(app, &identity)?;
     let org_name = serde_json::from_str::<Value>(&config)
         .ok()
@@ -216,9 +309,19 @@ pub fn add_account(app: &App, slot: Option<i64>, assume_yes: bool, alias: Option
 
     let _lock = FileLock::acquire(&app.paths.lock_file)?;
     if app.roster()?.is_none() {
+        if at_start.is_some() {
+            return Err(Error::Config(
+                "The account list was removed while this command was running. This command changed nothing; run \
+                 it again."
+                    .into(),
+            ));
+        }
         app.save_roster(&mut Roster::empty())?;
     }
     let mut roster = app.roster_migrated()?.unwrap_or_else(Roster::empty);
+    // The drift checks again, now under the lock: a switch can land before
+    // the lock is taken, after the reads above licensed these bytes.
+    reject_drift_since_verify(app, &identity, &credentials)?;
     let existing = roster.find_slot(&identity.email, &identity.org_uuid);
 
     // No slot given and the account is already managed: refresh it in place.
@@ -246,26 +349,21 @@ pub fn add_account(app: &App, slot: Option<i64>, assume_yes: bool, alias: Option
 
     let num = slot.map(|s| s.to_string()).unwrap_or_else(|| roster.next_number().to_string());
     let migrate_from = existing.filter(|old| *old != num);
-    if !assume_yes && !confirm_move(&roster, migrate_from.as_deref(), &num) {
-        crate::out!("{}", dimmed("Cancelled"));
-        return Ok(());
-    }
     let mut displace: Option<(String, String)> = None;
     if let Some(record) = roster.account(&num) {
         let same = jsonio::get_str(record, "email") == identity.email
             && jsonio::get_str(record, "organizationUuid") == identity.org_uuid;
         if !same {
-            let existing_email = roster.email(&num);
-            style::warning(&format!("Slot {num} already occupied"));
-            crate::out!("{existing_email} {}", tag(&roster, &num));
-            if !assume_yes {
-                let answer = style::prompt(&format!("Overwrite slot {num}? [y/N] ")).unwrap_or_default().to_lowercase();
-                if answer != "y" && answer != "yes" {
-                    crate::out!("{}", dimmed("Cancelled"));
-                    return Ok(());
-                }
-            }
-            displace = Some((existing_email, roster.org_uuid(&num)));
+            displace = Some((roster.email(&num), roster.org_uuid(&num)));
+        }
+    }
+    // Another terminal can reassign a slot, or give this account one, while
+    // the question is open or the server is being asked. The slots this add
+    // is about must still hold what the list it asked from said.
+    if slot.is_some() {
+        let listed_in = listed.as_ref().and_then(|l| l.find_slot(&identity.email, &identity.org_uuid));
+        for check in [listed_in.as_deref(), Some(num.as_str()), migrate_from.as_deref()].into_iter().flatten() {
+            reject_changed_slot(listed.as_ref(), &roster, check)?;
         }
     }
 
@@ -818,12 +916,21 @@ fn read_slot(app: &App, roster: &Roster, num: &str, action: &str) -> Result<Slot
     // A refresh that could not store its successor set it aside under this
     // slot number. Nothing would look for it there once the account has
     // moved, so it is taken in first and is what moves.
-    if refresh::adopt_stashed_successor(app, num, &email, &mut credentials).is_err() {
-        return Err(Error::Config(format!(
-            "The logins set aside by earlier refreshes could not be read, so whether Account-{num} has a newer \
-             login waiting cannot be told. Nothing was changed. Retry once they are readable again, or see \
-             `cswap unclaimed`."
-        )));
+    match refresh::adopt_stashed_successor(app, num, &email, &mut credentials) {
+        Ok(()) => {}
+        Err(refresh::AdoptError::Unreadable) => {
+            return Err(Error::Config(format!(
+                "The logins set aside by earlier refreshes could not be read, so whether Account-{num} has a newer \
+                 login waiting cannot be told. Nothing was changed. Retry once they are readable again, or see \
+                 `cswap unclaimed`."
+            )))
+        }
+        Err(refresh::AdoptError::WriteFailed) => {
+            return Err(Error::Config(format!(
+                "A login set aside for Account-{num} by an earlier refresh could not be saved to it. Nothing was \
+                 changed. Fix the storage failure, then retry."
+            )))
+        }
     }
     Ok(SlotData {
         credentials,
@@ -1155,4 +1262,58 @@ pub fn purge(app: &App, assume_yes: bool) -> Result<()> {
     }
     crate::out!("\n{}", accent("Purge complete."));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn roster_with(records: &[(&str, Value)]) -> Roster {
+        let mut roster = Roster::empty();
+        for (num, record) in records {
+            roster.accounts_mut().insert(num.to_string(), record.clone());
+        }
+        roster
+    }
+
+    fn record(email: &str, org: &str, uuid: &str) -> Value {
+        json!({"email": email, "organizationUuid": org, "uuid": uuid, "organizationName": ""})
+    }
+
+    #[test]
+    fn a_slot_that_still_holds_what_it_did_is_no_refusal() {
+        let then = roster_with(&[("2", record("b@x.com", "", "uuid-2"))]);
+        // Unchanged, and a uuid filled in since on either side.
+        assert!(reject_changed_slot(Some(&then), &then, "2").is_ok());
+        let backfilled = roster_with(&[("2", record("b@x.com", "", ""))]);
+        assert!(reject_changed_slot(Some(&backfilled), &then, "2").is_ok());
+        assert!(reject_changed_slot(Some(&then), &backfilled, "2").is_ok());
+        // Empty then, empty now (and no list at all then).
+        assert!(reject_changed_slot(None, &Roster::empty(), "5").is_ok());
+    }
+
+    #[test]
+    fn a_slot_swapped_emptied_or_filled_since_is_refused() {
+        let then = roster_with(&[("2", record("b@x.com", "", "uuid-2"))]);
+        let swapped = roster_with(&[("2", record("c@x.com", "", "uuid-3"))]);
+        let err = reject_changed_slot(Some(&then), &swapped, "2").unwrap_err().to_string();
+        assert!(err.contains("Slot 2 now holds c@x.com"), "{err}");
+        assert!(err.contains("This command changed nothing"), "{err}");
+
+        let err = reject_changed_slot(Some(&then), &Roster::empty(), "2").unwrap_err().to_string();
+        assert!(err.contains("Slot 2 now holds no account"), "{err}");
+
+        let err = reject_changed_slot(None, &then, "2").unwrap_err().to_string();
+        assert!(err.contains("it held no account"), "{err}");
+
+        // Same email and org, another account under them: the id tells apart.
+        let other_uuid = roster_with(&[("2", record("b@x.com", "", "uuid-9"))]);
+        let err = reject_changed_slot(Some(&then), &other_uuid, "2").unwrap_err().to_string();
+        assert!(err.contains("(account id uuid-9)"), "{err}");
+
+        // Same email, another organization with the same name: its id does.
+        let other_org = roster_with(&[("2", record("b@x.com", "org-9", "uuid-2"))]);
+        let err = reject_changed_slot(Some(&then), &other_org, "2").unwrap_err().to_string();
+        assert!(err.contains("(organization id org-9)"), "{err}");
+    }
 }
