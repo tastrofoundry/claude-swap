@@ -76,6 +76,89 @@ fn the_login_decides_which_account_is_active_under_a_relabelled_config() {
     assert_eq!(sb.json(&["list", "--cached", "--json"])["activeAccountNumber"], 1);
 }
 
+/// Login stamps (`refreshTokenExpiresAt`) of two sign-ins, far apart.
+const LINE_1: i64 = 9_000_000_000_000;
+const LINE_2: i64 = LINE_1 - 86_400_000;
+
+/// A login with no account ids, an explicit access-token expiry and an
+/// optional sign-in stamp: what a renewal by Claude Code leaves behind.
+fn stamped(access: &str, refresh: &str, expires_at: i64, stamp: Option<i64>) -> String {
+    let mut oauth = json!({"accessToken": access, "refreshToken": refresh, "expiresAt": expires_at});
+    if let Some(stamp) = stamp {
+        oauth["refreshTokenExpiresAt"] = json!(stamp);
+    }
+    json!({"claudeAiOauth": oauth}).to_string()
+}
+
+#[test]
+fn a_renewed_login_without_ids_is_its_own_slots_not_the_labelled_one() {
+    // Claude Code's renewal is a new refresh token with the same login
+    // stamp, held by no backup. Under a config naming slot 1 it is still
+    // read as slot 2's.
+    let Fleet { sb, a, b } = two_accounts("linux");
+    set_backup(&sb, 1, &a.email, &stamped("at-1", "rt-1", 1000, Some(LINE_1)));
+    set_backup(&sb, 2, &b.email, &stamped("at-2", "rt-2", 500, Some(LINE_2)));
+    sb.set_live_credentials(&stamped("at-2r", "rt-2-renewed", 2000, Some(LINE_2 + 300)));
+    relabel(&sb, &a);
+    assert_eq!(sb.json(&["list", "--cached", "--json"])["activeAccountNumber"], 2);
+}
+
+#[test]
+fn stamps_that_name_no_slot_leave_the_label_in_charge() {
+    let Fleet { sb, a, b } = two_accounts("linux");
+    relabel(&sb, &a);
+    let active = |sb: &Sandbox| sb.json(&["list", "--cached", "--json"])["activeAccountNumber"].clone();
+
+    // Both slots' stamps within the jitter of the live one.
+    set_backup(&sb, 1, &a.email, &stamped("at-1", "rt-1", 500, Some(LINE_2 + 100)));
+    set_backup(&sb, 2, &b.email, &stamped("at-2", "rt-2", 500, Some(LINE_2)));
+    sb.set_live_credentials(&stamped("at-2r", "rt-2-renewed", 9_999_999_999_000, Some(LINE_2 + 300)));
+    assert_eq!(active(&sb), 1, "stamp shared");
+
+    // The live login is no later generation of slot 2's.
+    set_backup(&sb, 1, &a.email, &stamped("at-1", "rt-1", 500, Some(LINE_1)));
+    sb.set_live_credentials(&stamped("at-2r", "rt-2-renewed", 500, Some(LINE_2 + 300)));
+    assert_eq!(active(&sb), 1, "not a later generation");
+
+    // No stamp to compare.
+    sb.set_live_credentials(&stamped("at-2r", "rt-2-renewed", 9_999_999_999_000, None));
+    assert_eq!(active(&sb), 1, "no stamp");
+}
+
+#[test]
+fn ids_outrank_the_stamps() {
+    // Slot 2's stamp and a later expiry, but the ids are of an account no
+    // slot has.
+    let Fleet { sb, a, b } = two_accounts("linux");
+    set_backup(&sb, 2, &b.email, &stamped("at-2", "rt-2", 500, Some(LINE_2)));
+    let mut live: Value = serde_json::from_str(&stamped("at-x", "rt-x", 2000, Some(LINE_2 + 300))).unwrap();
+    live["claudeAiOauth"]["accountUuid"] = json!("uuid-elsewhere");
+    sb.set_live_credentials(&live.to_string());
+    relabel(&sb, &a);
+    assert_eq!(sb.json(&["list", "--cached", "--json"])["activeAccountNumber"], Value::Null);
+}
+
+#[test]
+fn a_switch_files_a_renewed_login_under_its_own_slot_by_the_stamps() {
+    let Fleet { sb, a, b } = two_accounts("linux");
+    set_backup(&sb, 1, &a.email, &stamped("at-1", "rt-1", 1000, Some(LINE_1)));
+    set_backup(&sb, 2, &b.email, &stamped("at-2", "rt-2", 1000, Some(LINE_2)));
+    sb.set_live_credentials(&stamped("at-2r", "rt-2-renewed", 2000, Some(LINE_2 + 300)));
+    relabel(&sb, &a);
+
+    // Already on slot 2, whatever the config says.
+    assert_eq!(sb.json(&["switch", "2", "--json"])["switched"], false);
+
+    // Switching to the labelled slot is a real switch: slot 1's stored
+    // login is activated, its backup is not touched, and slot 2's backup
+    // moves on to the renewed login.
+    let result = sb.json(&["switch", "1", "--json"]);
+    assert_eq!(result["switched"], true, "{result}");
+    assert!(sb.backup(2, &b.email).contains("rt-2-renewed"));
+    assert!(sb.backup(1, &a.email).contains("\"rt-1\""));
+    assert!(sb.live_credentials().contains("\"rt-1\""));
+}
+
 #[test]
 fn a_login_whose_ids_are_no_managed_accounts_is_reported_and_left_alone() {
     let Fleet { sb, a, .. } = two_accounts("linux");
@@ -395,6 +478,75 @@ fn a_swap_stops_when_the_set_aside_logins_cannot_be_read() {
     assert!(sb.backup(1, &a.email).contains("rt-a1"));
 }
 
+/// Make every write inside the credentials directory fail while reads keep
+/// working: a full or read-only store, as a test can arrange one.
+#[cfg(unix)]
+fn make_credentials_unwritable(sb: &Sandbox) {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = sb.data().join("credentials");
+    // The per-slot refresh locks must already exist: opening an existing
+    // file needs no write permission on the directory, creating one does.
+    for num in [1, 2] {
+        std::fs::write(dir.join(format!(".consume-{num}.lock")), "").unwrap();
+    }
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+}
+
+#[cfg(unix)]
+fn make_credentials_writable(sb: &Sandbox) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = std::fs::set_permissions(sb.data().join("credentials"), std::fs::Permissions::from_mode(0o755));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_swap_that_cannot_save_a_set_aside_login_says_nothing_changed() {
+    let Fleet { sb, a, .. } = two_accounts("linux");
+    stash_successor(&sb, &credential("at-a7", "rt-a7", 7200));
+    make_credentials_unwritable(&sb);
+    let out = sb.run(&["swap", "1", "2"]);
+    make_credentials_writable(&sb);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("Nothing was changed. Fix the storage failure"), "{}", stderr(&out));
+    assert_eq!(sb.roster()["accounts"]["1"]["email"], a.email);
+    assert!(sb.backup(1, &a.email).contains("rt-a1"));
+}
+
+#[test]
+fn a_set_aside_successor_is_adopted_without_spending_the_grant_again() {
+    let Fleet { sb, a, .. } = two_accounts("linux");
+    // Expired, so the listing fetches instead of serving the cached reading.
+    set_backup(&sb, 1, &a.email, &credential("at-a0", "rt-a1", -600));
+    stash_successor(&sb, &credential("at-a7", "rt-a7", 7200));
+    sb.server.set_usage("at-a7", 10.0, 10.0);
+    sb.server.clear_log();
+    let doc = sb.json(&["list", "--json"]);
+    assert_eq!(account_row(&doc, 1)["usageStatus"], "ok", "{doc}");
+    assert_eq!(sb.server.count("POST token"), 0, "{:?}", sb.server.log());
+    assert!(sb.backup(1, &a.email).contains("rt-a7"));
+}
+
+#[cfg(unix)]
+#[test]
+fn a_refresh_that_cannot_save_its_successor_marks_the_profile_holding_the_spent_grant() {
+    let Fleet { sb, a, .. } = two_accounts("linux");
+    // The idle profile holds the same generation as the backup, so the
+    // refresh below spends the very grant the profile would launch on.
+    let spent = credential("at-a0", "rt-a1", -600);
+    set_backup(&sb, 1, &a.email, &spent);
+    seed_profile(&sb, &a.email, &spent);
+    sb.server.set_refresh("rt-a1", "at-a2", "rt-a2");
+    sb.server.set_usage("at-a2", 10.0, 10.0);
+    make_credentials_unwritable(&sb);
+    sb.server.clear_log();
+    let _ = sb.run(&["list", "--json"]);
+    make_credentials_writable(&sb);
+    assert_eq!(sb.server.count("POST token"), 1, "{:?}", sb.server.log());
+    assert!(sb.backup(1, &a.email).contains("rt-a1"), "the successor could not be stored");
+    let marker = sb.data().join("sessions/.1-alice_example.com.cswap-stale-credentials");
+    assert!(marker.exists(), "the profile holds the spent grant and must not be reused on it");
+}
+
 // -- session mode and sign-in ---------------------------------------------------------
 
 #[cfg(unix)]
@@ -440,6 +592,38 @@ fn with_fake_claude(sb: &Sandbox, bin: &Path, args: &[&str]) -> Command {
     let mut cmd = sb.command();
     cmd.env("PATH", format!("{}:/usr/bin:/bin", bin.display())).args(args).stdin(Stdio::piped());
     cmd
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_stops_when_a_set_aside_login_cannot_be_read() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    let bin = install_fake_claude(&sb);
+    stash_successor(&sb, &credential("at-a7", "rt-a7", 7200));
+    std::fs::write(sb.data().join("credentials/.unclaimed-manifest.json"), "{ not json").unwrap();
+    sb.server.clear_log();
+    let out = with_fake_claude(&sb, &bin, &["run", "1"]).output().unwrap();
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("cswap unclaimed --purge ID"), "{}", stderr(&out));
+    assert_eq!(sb.server.count("POST token"), 0, "{:?}", sb.server.log());
+    assert!(!sb.data().join("sessions/1-alice_example.com/.credentials.json").exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn a_run_stops_when_a_set_aside_login_cannot_be_written_back() {
+    // The stored login is spent: its successor is waiting in the stash.
+    let Fleet { sb, .. } = two_accounts("linux");
+    let bin = install_fake_claude(&sb);
+    stash_successor(&sb, &credential("at-a7", "rt-a7", 7200));
+    make_credentials_unwritable(&sb);
+    sb.server.clear_log();
+    let out = with_fake_claude(&sb, &bin, &["run", "1"]).output().unwrap();
+    make_credentials_writable(&sb);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stderr(&out).contains("the stored login is spent"), "{}", stderr(&out));
+    assert_eq!(sb.server.count("POST token"), 0, "{:?}", sb.server.log());
+    assert!(!sb.data().join("sessions/1-alice_example.com/.credentials.json").exists());
 }
 
 #[cfg(unix)]

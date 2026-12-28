@@ -84,25 +84,43 @@ pub fn normalize_path(path: &Path) -> PathBuf {
     }
 }
 
-/// The mapping covering `dir`: among keys equal to or an ancestor of it, the
-/// longest wins.
+/// `path` without the case and Unicode form that macOS ignores.
+fn fold(path: &str) -> String {
+    use unicode_normalization::UnicodeNormalization;
+    path.to_lowercase().nfc().collect()
+}
+
+/// The key stored for the normalized `path`, in whatever spelling.
+///
+/// A key that differs only in case or Unicode form counts when both name the
+/// same directory on disk, which they don't on a case-sensitive volume. No
+/// other key is looked up on disk, so a mapped directory on an unreachable
+/// volume cannot hold up the lookup of an unrelated one.
+fn find_key(mappings: &Object, path: &str) -> Option<String> {
+    if mappings.contains_key(path) {
+        return Some(path.to_string());
+    }
+    let folded = fold(path);
+    mappings
+        .keys()
+        .find(|key| fold(key) == folded && crate::fsutil::same_directory(Path::new(key), Path::new(path)))
+        .cloned()
+}
+
+/// The mapping covering `dir`: the search goes from `dir` up to the root, so
+/// nested folders inherit the closest mapping.
 fn resolve(mappings: &Object, dir: &Path) -> Option<(String, String, String)> {
     let dir = normalize_path(dir);
-    mappings
-        .iter()
-        .filter(|(key, _)| {
-            dir.starts_with(Path::new(key))
-                || dir.ancestors().any(|ancestor| crate::fsutil::same_directory(ancestor, Path::new(key)))
-        })
-        .max_by_key(|(key, _)| key.len())
-        .and_then(|(key, value)| {
-            let entry = value.as_object()?;
-            Some((
-                key.clone(),
-                jsonio::get_str(entry, "email").to_string(),
-                jsonio::get_str(entry, "organizationUuid").to_string(),
-            ))
-        })
+    for ancestor in dir.ancestors() {
+        let Some(key) = find_key(mappings, &ancestor.display().to_string()) else { continue };
+        let entry = mappings[&key].as_object()?;
+        return Some((
+            key,
+            jsonio::get_str(entry, "email").to_string(),
+            jsonio::get_str(entry, "organizationUuid").to_string(),
+        ));
+    }
+    None
 }
 
 /// `(slot, email, org)` for a directory: `(None, None, "")` when nothing
@@ -183,6 +201,9 @@ pub fn cmd_map(app: &App, account: Option<&str>, path: Option<&str>) -> Result<(
     }
     let key = normalized.display().to_string();
     let mut mappings = load(app);
+    // A spelling the file system treats as the same directory updates the
+    // stored key instead of adding a second one beside it.
+    let key = find_key(&mappings, &key).unwrap_or(key);
     let previous = mappings
         .get(&key)
         .and_then(Value::as_object)
@@ -206,11 +227,13 @@ pub fn cmd_unmap(app: &App, path: Option<&str>) -> Result<()> {
     };
     let key = normalize_path(&target).display().to_string();
     let mut mappings = load(app);
-    if mappings.remove(&key).is_some() {
-        save(app, mappings)?;
-        crate::out!("{} {key}", accent("Unmapped"));
-    } else {
-        crate::out!("{}", dimmed(&format!("No mapping for {key}")));
+    match find_key(&mappings, &key) {
+        Some(stored) => {
+            mappings.remove(&stored);
+            save(app, mappings)?;
+            crate::out!("{} {stored}", accent("Unmapped"));
+        }
+        None => crate::out!("{}", dimmed(&format!("No mapping for {key}"))),
     }
     Ok(())
 }
@@ -236,6 +259,55 @@ mod tests {
         // A sibling whose name merely shares a prefix is not a child.
         std::fs::create_dir_all(root.join("workshop")).unwrap();
         assert!(resolve(&mappings, &root.join("workshop")).is_none());
+    }
+
+    #[test]
+    fn other_spelling_of_the_same_directory() {
+        // macOS opens a directory under a spelling its name does not have.
+        // The stored key keeps whichever spelling it was written with (the
+        // Python tool may have written it), and every lookup must find it.
+        use unicode_normalization::UnicodeNormalization;
+        for (on_disk, typed) in
+            [("Work".to_string(), "work".to_string()), ("Büro".nfc().collect(), "Büro".nfd().collect())]
+        {
+            let dir = tempfile::tempdir().unwrap();
+            let root = std::fs::canonicalize(dir.path()).unwrap();
+            std::fs::create_dir_all(root.join(&on_disk).join("app")).unwrap();
+            if !root.join(&typed).exists() {
+                continue; // this file system tells the two spellings apart
+            }
+            let mut mappings = Object::new();
+            let stored_key = root.join(&typed).display().to_string();
+            mappings.insert(stored_key.clone(), json!({"email": "a@x.com", "organizationUuid": ""}));
+
+            let hit = resolve(&mappings, &root.join(&on_disk).join("app")).unwrap();
+            assert_eq!(hit.1, "a@x.com", "{on_disk} vs {typed}");
+
+            // Writing under the other spelling updates the stored key.
+            let other = root.join(&on_disk).display().to_string();
+            assert_eq!(find_key(&mappings, &other).as_deref(), Some(stored_key.as_str()));
+            mappings.insert(stored_key, json!({"email": "b@x.com", "organizationUuid": ""}));
+            assert_eq!(mappings.len(), 1);
+            let by_typed = find_key(&mappings, &root.join(&typed).display().to_string()).unwrap();
+            assert_eq!(jsonio::get_str(mappings[&by_typed].as_object().unwrap(), "email"), "b@x.com");
+
+            assert!(find_key(&mappings, &root.join(&on_disk).display().to_string()).is_some());
+        }
+    }
+
+    #[test]
+    fn directories_that_differ_only_in_case_stay_apart() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = std::fs::canonicalize(dir.path()).unwrap();
+        std::fs::create_dir(root.join("Work")).unwrap();
+        if root.join("work").exists() {
+            return; // this file system ignores case
+        }
+        std::fs::create_dir(root.join("work")).unwrap();
+        let mut mappings = Object::new();
+        mappings.insert(root.join("Work").display().to_string(), json!({"email": "a@x.com", "organizationUuid": ""}));
+        assert!(resolve(&mappings, &root.join("work")).is_none());
+        assert!(find_key(&mappings, &root.join("work").display().to_string()).is_none());
     }
 
     #[test]

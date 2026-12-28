@@ -544,6 +544,132 @@ fn auto_respects_another_live_engine() {
     assert_eq!(sb.run(&["auto", "--once"]).status.code(), Some(2));
 }
 
+// -- add takes its slot at write time -------------------------------------------------
+
+/// A `cswap add` paused at its question, so the account list can change
+/// underneath it before it is answered.
+struct Asked {
+    child: std::process::Child,
+    seen: std::sync::Arc<std::sync::Mutex<String>>,
+    reader: Option<std::thread::JoinHandle<()>>,
+}
+
+fn spawn_asked(sb: &Sandbox, args: &[&str]) -> Asked {
+    use std::io::Read;
+    use std::process::Stdio;
+    let mut child =
+        sb.command().args(args).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn().unwrap();
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+    let drain = |mut pipe: std::process::ChildStdout| {
+        let sink = seen.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 1024];
+            while let Ok(n) = pipe.read(&mut chunk) {
+                if n == 0 {
+                    break;
+                }
+                sink.lock().unwrap().push_str(&String::from_utf8_lossy(&chunk[..n]));
+            }
+        })
+    };
+    let reader = drain(child.stdout.take().unwrap());
+    // stderr is drained too, into the same buffer: the refusal a test looks
+    // for may be printed there.
+    let mut err_pipe = child.stderr.take().unwrap();
+    let sink = seen.clone();
+    std::thread::spawn(move || {
+        let mut chunk = [0u8; 1024];
+        while let Ok(n) = err_pipe.read(&mut chunk) {
+            if n == 0 {
+                break;
+            }
+            sink.lock().unwrap().push_str(&String::from_utf8_lossy(&chunk[..n]));
+        }
+    });
+    Asked { child, seen, reader: Some(reader) }
+}
+
+impl Asked {
+    fn wait_for(&self, needle: &str) {
+        for _ in 0..400 {
+            if self.seen.lock().unwrap().contains(needle) {
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+        panic!("never saw {needle:?} in {:?}", self.seen.lock().unwrap());
+    }
+
+    fn answer(mut self, text: &str) -> std::process::Output {
+        use std::io::Write;
+        self.child.stdin.as_mut().unwrap().write_all(text.as_bytes()).unwrap();
+        drop(self.child.stdin.take());
+        let status = self.child.wait().unwrap();
+        self.reader.take().unwrap().join().unwrap();
+        let stdout = self.seen.lock().unwrap().clone().into_bytes();
+        std::process::Output { status, stdout, stderr: Vec::new() }
+    }
+}
+
+/// Sign in as a third, unmanaged account, ready to be added.
+fn third_login(sb: &Sandbox) -> Account {
+    let carol = Account::new("carol@example.com", "uuid-carol");
+    sb.login_as(&carol, &credential("at-c1", "rt-c1", 7200));
+    sb.server.set_profile("at-c1", &carol);
+    carol
+}
+
+#[cfg(unix)]
+#[test]
+fn add_slot_refuses_an_account_added_during_the_question() {
+    let Fleet { sb, b, .. } = two_accounts("linux");
+    let carol = third_login(&sb);
+    // Slot 2 is bob's, so the add asks before overwriting it.
+    let asked = spawn_asked(&sb, &["add", "--slot", "2"]);
+    asked.wait_for("Overwrite slot 2?");
+    // Meanwhile, another terminal adds the same login at slot 4.
+    sb.ok(&["add", "--slot", "4", "--yes"]);
+    let out = asked.answer("y\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("Slot 4 now holds carol@example.com"), "{}", stdout(&out));
+    let roster = sb.roster();
+    let mut slots: Vec<&String> = roster["accounts"].as_object().unwrap().keys().collect();
+    slots.sort();
+    assert_eq!(slots, ["1", "2", "4"], "{roster}");
+    assert!(sb.backup(2, &b.email).contains("rt-b1"), "slot 2 was not overwritten");
+    assert!(sb.backup(4, &carol.email).contains("rt-c1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn add_refuses_an_account_list_removed_during_the_question() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    third_login(&sb);
+    let asked = spawn_asked(&sb, &["add", "--slot", "2"]);
+    asked.wait_for("Overwrite slot 2?");
+    std::fs::remove_dir_all(sb.data()).unwrap();
+    let out = asked.answer("y\n");
+    assert_eq!(out.status.code(), Some(1));
+    assert!(stdout(&out).contains("account list was removed"), "{}", stdout(&out));
+}
+
+#[cfg(unix)]
+#[test]
+fn add_asks_without_holding_the_lock() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    third_login(&sb);
+    // Another cswap holding the data lock must not block the question: the
+    // answer below cancels before the lock is ever wanted.
+    let lock = std::fs::File::create(sb.data().join(".lock")).unwrap();
+    lock.try_lock().unwrap();
+    let asked = spawn_asked(&sb, &["add", "--slot", "2"]);
+    asked.wait_for("Overwrite slot 2?");
+    let out = asked.answer("n\n");
+    assert_eq!(out.status.code(), Some(0));
+    assert!(stdout(&out).contains("Cancelled"), "{}", stdout(&out));
+    drop(lock);
+}
+
 #[cfg(unix)]
 #[test]
 fn api_key_session_keeps_the_default_login_and_has_no_seed() {

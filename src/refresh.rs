@@ -100,16 +100,26 @@ fn stash_successor(app: &App, num: &str, successor: &str, reason: &str, consumed
     }
 }
 
+/// Why a stashed successor could not be adopted. The distinction is the
+/// remedy: an unreadable stash wants the Keychain unlocked or the file
+/// fixed, a failed write-back wants the storage failure fixed — and the
+/// successor stays stashed either way.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum AdoptError {
+    Unreadable,
+    WriteFailed,
+}
+
 /// Adopt a successor a previous pass spent a grant for but could not store.
-/// `Err(())` when the stash cannot be read: the caller must not POST (or move
-/// the slot), since the stashed bytes may be the only copy of the live
-/// generation. The caller holds cswap's lock.
-pub fn adopt_stashed_successor(app: &App, num: &str, email: &str, current: &mut String) -> Result<(), ()> {
+/// On error the caller must not POST (or move the slot), since the stashed
+/// bytes may be the only copy of the live generation. The caller holds
+/// cswap's lock.
+pub fn adopt_stashed_successor(app: &App, num: &str, email: &str, current: &mut String) -> Result<(), AdoptError> {
     if current.is_empty() {
         // An empty backup names no generation a stashed login could follow.
         return Ok(());
     }
-    let entries = app.store.list_unclaimed_strict().map_err(|_| ())?;
+    let entries = app.store.list_unclaimed_strict().map_err(|_| AdoptError::Unreadable)?;
     for (id, row) in &entries {
         let Some(row) = row.as_object() else { continue };
         if row.get("configSlot").and_then(Value::as_str) != Some(num) {
@@ -123,7 +133,7 @@ pub fn adopt_stashed_successor(app: &App, num: &str, email: &str, current: &mut 
         if consumed.is_some() && consumed == fp(current).as_deref() {
             let bytes = match app.store.read_unclaimed_strict(id) {
                 Ok(bytes) => bytes,
-                Err(_) => return Err(()),
+                Err(_) => return Err(AdoptError::Unreadable),
             };
             if bytes.is_empty() {
                 // A row whose bytes are gone can never be adopted.
@@ -131,7 +141,7 @@ pub fn adopt_stashed_successor(app: &App, num: &str, email: &str, current: &mut 
                 continue;
             }
             if app.write_account_credentials(num, email, &bytes).is_err() {
-                return Err(());
+                return Err(AdoptError::WriteFailed);
             }
             let _ = app.store.remove_unclaimed(id);
             log::info(format!("Adopted account {num}'s stashed successor {id} into its backup"));
@@ -169,8 +179,13 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
         if unreadable {
             return RefreshOutcome::failed("transient");
         }
-        if adopt_stashed_successor(app, num, email, &mut current).is_err() {
-            return RefreshOutcome::failed("stash-unreadable");
+        match adopt_stashed_successor(app, num, email, &mut current) {
+            Ok(()) => {}
+            Err(AdoptError::Unreadable) => return RefreshOutcome::failed("stash-unreadable"),
+            // Distinct from the read failure above: the successor IS
+            // readable, it just could not be written back to the store. A
+            // keychain-unlock remedy would be the wrong advice here.
+            Err(AdoptError::WriteFailed) => return RefreshOutcome::failed("stash-write-failed"),
         }
         if current.is_empty() {
             return RefreshOutcome::failed("transient"); // slot removed meanwhile
@@ -265,8 +280,22 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
             }
         }
     };
+    let slot_took_successor = reason.is_none();
     if let Some(reason) = reason {
-        let stashed = stash_successor(app, num, &successor, reason, &consumed_fp);
+        let mut stashed = stash_successor(app, num, &successor, reason, &consumed_fp);
+        if !stashed {
+            // Neither the slot nor the stash holds the successor: set it
+            // aside once more on the way out before giving up on it. The
+            // grant is spent either way, so losing these bytes strands the
+            // account.
+            stashed = stash_successor(app, num, &successor, "consume-gate-interrupted", &consumed_fp);
+            if !stashed {
+                log::error(format!(
+                    "Account {num}'s consumed successor could not be stashed. Run `cswap login {num}` if the slot \
+                     strikes."
+                ));
+            }
+        }
         let storage_failed = matches!(
             reason,
             "consume-gate-persist-failed" | "consume-gate-persist-lock-failed" | "consume-gate-store-unreadable"
@@ -276,7 +305,37 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
             outcome.stashed = stashed;
         }
     }
+    if !slot_took_successor {
+        mark_profile_spent(app, num, email, &successor, &consumed_fp);
+    }
     outcome
+}
+
+/// The slot missed its successor, and `cswap run` checks a session profile
+/// for reuse before the gate that would adopt the set-aside login. A
+/// quiescent profile still holding the grant this refresh just spent must
+/// not pass that check, so it is marked stale; a mark that cannot be
+/// written is an error worth shouting about, since nothing else keeps the
+/// next launch off the spent token.
+fn mark_profile_spent(app: &App, num: &str, email: &str, successor: &str, consumed_fp: &Option<String>) {
+    if fp(successor) == *consumed_fp {
+        return; // no newer generation was issued; the profile's grant is unspent
+    }
+    let dir = session::session_dir(&app.paths, num, email);
+    if !dir.is_dir() || !session::quiescent(&dir) {
+        return;
+    }
+    // Strict, as everywhere a profile is compared with the backup: an
+    // unreadable Keychain item must not let a plaintext seed answer for it.
+    let unmarked = match app.store.read_config_dir_credentials(&dir.display().to_string(), true, None) {
+        Ok(profile) => fp(&profile) == *consumed_fp && !session::mark_session_stale(&dir),
+        Err(_) => true,
+    };
+    if unmarked {
+        log::error(format!(
+            "Account {num}'s session profile could not be marked stale; it may be reused on a spent grant."
+        ));
+    }
 }
 
 /// What a locked refresh of the active login produced.

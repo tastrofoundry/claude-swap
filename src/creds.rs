@@ -165,6 +165,79 @@ pub fn is_access_token_expired(credentials: &str) -> bool {
     }
 }
 
+/// How far apart two `refreshTokenExpiresAt` values may sit and still be
+/// one login. See [`live_is_newer_generation`].
+pub const LINEAGE_STAMP_JITTER_MS: f64 = 5_000.0;
+
+/// A numeric stamp field: absent or null reads as 0, a number as itself,
+/// anything else refuses (`None`). Text that merely spells a number is not
+/// read as one.
+fn stamp_number(oauth: &Map<String, Value>, key: &str) -> Option<f64> {
+    match oauth.get(key) {
+        None | Some(Value::Null) => Some(0.0),
+        Some(Value::Number(_)) => oauth[key].as_f64(),
+        Some(_) => None,
+    }
+}
+
+/// Whether the stamps show the live login to be a newer generation of the
+/// login `backup` holds. It reads bytes only, for when no identity lookup
+/// answered.
+///
+/// A refresh does not move `refreshTokenExpiresAt`, so a live value within
+/// [`LINEAGE_STAMP_JITTER_MS`] of the backup's marks the same login, and a
+/// later access-token `expiresAt` the newer generation. No other slot's
+/// backup in `others` — `(bytes, unreadable)` per slot — may sit within
+/// that jitter too; one that cannot be read counts as a collision, not as
+/// an empty slot. A stamp that cannot be compared refuses, and so does a
+/// live login without both an access token and a refresh token.
+pub fn live_is_newer_generation(live_oauth: &Map<String, Value>, backup: &str, others: &[(&str, bool)]) -> bool {
+    if backup.is_empty()
+        || nonempty_str(live_oauth, "accessToken").is_none()
+        || nonempty_str(live_oauth, "refreshToken").is_none()
+    {
+        return false;
+    }
+    let own_oauth = extract_oauth_data(backup).unwrap_or_default();
+    let (Some(live_at), Some(own_at), Some(live_exp), Some(own_exp)) = (
+        stamp_number(live_oauth, "refreshTokenExpiresAt"),
+        stamp_number(&own_oauth, "refreshTokenExpiresAt"),
+        stamp_number(live_oauth, "expiresAt"),
+        stamp_number(&own_oauth, "expiresAt"),
+    ) else {
+        return false;
+    };
+    if live_at == 0.0 || own_at == 0.0 {
+        return false;
+    }
+    // Compared so that a pair with no ordering (an infinity against an
+    // infinity) refuses instead of passing.
+    use std::cmp::Ordering::{Equal, Greater, Less};
+    if !matches!((live_at - own_at).abs().partial_cmp(&LINEAGE_STAMP_JITTER_MS), Some(Less | Equal)) {
+        return false;
+    }
+    if !matches!(live_exp.partial_cmp(&own_exp), Some(Greater)) {
+        return false;
+    }
+    for (other_backup, unreadable) in others {
+        if *unreadable {
+            return false; // cannot verify counts as a collision
+        }
+        if other_backup.is_empty() {
+            continue;
+        }
+        let other_oauth = extract_oauth_data(other_backup).unwrap_or_default();
+        let Some(other_at) = stamp_number(&other_oauth, "refreshTokenExpiresAt") else {
+            return false;
+        };
+        if other_at != 0.0 && !matches!((live_at - other_at).abs().partial_cmp(&LINEAGE_STAMP_JITTER_MS), Some(Greater))
+        {
+            return false;
+        }
+    }
+    true
+}
+
 /// When the stored login itself lapses (`refreshTokenExpiresAt`), in epoch
 /// seconds. Logins issued before Claude Code recorded the field carry
 /// nothing, which means "unknown", never "now".
@@ -397,6 +470,61 @@ mod tests {
     fn approved_form_is_the_last_twenty_chars() {
         assert_eq!(approved_form("sk-ant-api03-0123456789abcdefghij"), "0123456789abcdefghij");
         assert_eq!(approved_form("short"), "short");
+    }
+
+    #[test]
+    fn newer_generation_is_shown_by_the_stamps() {
+        let blob = |oauth: Value| json!({ "claudeAiOauth": oauth }).to_string();
+        let live = extract_oauth_data(&blob(json!({
+            "accessToken": "at-new", "refreshToken": "rt-new",
+            "expiresAt": 2000, "refreshTokenExpiresAt": 9_000_000_000_300i64,
+        })))
+        .unwrap();
+        let backup = blob(json!({
+            "accessToken": "at-old", "refreshToken": "rt-old",
+            "expiresAt": 500, "refreshTokenExpiresAt": 9_000_000_000_000i64,
+        }));
+        let other_line = blob(json!({
+            "accessToken": "at-x", "refreshToken": "rt-x",
+            "expiresAt": 500, "refreshTokenExpiresAt": 8_000_000_000_000i64,
+        }));
+        // Same sign-in stamp (within the jitter), later access-token expiry.
+        assert!(live_is_newer_generation(&live, &backup, &[]));
+        assert!(live_is_newer_generation(&live, &backup, &[(&other_line, false), ("", false)]));
+        // Another slot sharing the stamp, or one that cannot be read,
+        // refuses: the stamps no longer name one slot.
+        assert!(!live_is_newer_generation(&live, &backup, &[(&backup, false)]));
+        assert!(!live_is_newer_generation(&live, &backup, &[(&other_line, true)]));
+        // Not a later generation.
+        let older = extract_oauth_data(&blob(json!({
+            "accessToken": "at-new", "refreshToken": "rt-new",
+            "expiresAt": 500, "refreshTokenExpiresAt": 9_000_000_000_300i64,
+        })))
+        .unwrap();
+        assert!(!live_is_newer_generation(&older, &backup, &[]));
+        // A different sign-in altogether.
+        let other_signin = extract_oauth_data(&blob(json!({
+            "accessToken": "at-new", "refreshToken": "rt-new",
+            "expiresAt": 2000, "refreshTokenExpiresAt": 9_000_000_100_000i64,
+        })))
+        .unwrap();
+        assert!(!live_is_newer_generation(&other_signin, &backup, &[]));
+        // No stamp, no refresh token, no backup: nothing to compare.
+        let unstamped = extract_oauth_data(&blob(json!({
+            "accessToken": "at-new", "refreshToken": "rt-new", "expiresAt": 2000,
+        })))
+        .unwrap();
+        assert!(!live_is_newer_generation(&unstamped, &backup, &[]));
+        let setup_token = extract_oauth_data(&blob(json!({"accessToken": "at-setup"}))).unwrap();
+        assert!(!live_is_newer_generation(&setup_token, &backup, &[]));
+        assert!(!live_is_newer_generation(&live, "", &[]));
+        // A stamp that is no number refuses rather than compares as text.
+        let textual = extract_oauth_data(&blob(json!({
+            "accessToken": "at-new", "refreshToken": "rt-new",
+            "expiresAt": 2000, "refreshTokenExpiresAt": "9000000000300",
+        })))
+        .unwrap();
+        assert!(!live_is_newer_generation(&textual, &backup, &[]));
     }
 
     #[test]

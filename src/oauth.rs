@@ -239,7 +239,7 @@ fn nonempty(v: Option<&Value>) -> Option<String> {
 /// predecessor server-side, so the caller must persist the successor or
 /// preserve it before doing anything else.
 pub fn refresh(credentials: &str, timeout: Duration) -> RefreshOutcome {
-    let Ok(Value::Object(mut blob)) = serde_json::from_str::<Value>(credentials) else {
+    let Ok(Value::Object(blob)) = serde_json::from_str::<Value>(credentials) else {
         return RefreshOutcome::failed("transient");
     };
     let refresh_token = blob
@@ -308,40 +308,70 @@ pub fn refresh(credentials: &str, timeout: Duration) -> RefreshOutcome {
         }
         return RefreshOutcome::failed("transient");
     }
-    let Ok(Value::Object(resp)) = serde_json::from_str::<Value>(&reply.body) else {
+    let Ok(resp) = serde_json::from_str::<Value>(&reply.body) else {
         fate_unknown("unparseable reply");
         return RefreshOutcome::failed("transient");
     };
-    let access_token = resp.get("access_token").and_then(Value::as_str).filter(|s| !s.is_empty());
-    let expires_in = resp.get("expires_in").and_then(Value::as_f64);
-    let (Some(access_token), Some(expires_in)) = (access_token, expires_in) else {
-        fate_unknown("reply without access_token/expires_in");
+    let Some((credentials, token_account)) = apply_token_reply(blob, &resp, creds::now_ms()) else {
+        // Nothing to save: a failure to retry, not a success.
+        fate_unknown("200 with no token");
         return RefreshOutcome::failed("transient");
     };
-    let Some(Value::Object(oauth)) = blob.get_mut("claudeAiOauth") else {
-        return RefreshOutcome::failed("transient");
-    };
-    oauth.insert("accessToken".into(), json!(access_token));
-    oauth.insert("expiresAt".into(), json!(creds::now_ms() + (expires_in * 1000.0) as i64));
-    if let Some(new_refresh) = resp.get("refresh_token").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    RefreshOutcome { credentials: Some(credentials), error: None, token_account, consumed_fp: Some(fp), stashed: false }
+}
+
+/// Apply a 200 token-endpoint reply to the credential blob, keeping every
+/// other member. `None` when the reply carries neither a refresh token nor
+/// an access token.
+///
+/// A 200 has consumed the grant whatever the body's shape, so a new refresh
+/// token is kept even beside bad fields: reporting a retryable failure
+/// would re-POST the spent one and `invalid_grant` a live account. A valid
+/// access token is likewise kept even when `expires_in` is missing or bad:
+/// the server did issue it, and discarding it would keep serving the old,
+/// possibly-revoked one. Without a usable lifetime the stored `expiresAt`
+/// still sorts after the value it replaces — the higher value marks the
+/// newer login — and reads as expired wherever that one had passed or was
+/// about to, so the next use refreshes.
+fn apply_token_reply(mut blob: Object, resp: &Value, now_ms: i64) -> Option<(String, Option<Identity>)> {
+    // A body that is no object carries no fields at all.
+    let empty = Object::new();
+    let resp = resp.as_object().unwrap_or(&empty);
+    let token = |key: &str| resp.get(key).and_then(Value::as_str).filter(|s| !s.is_empty());
+    let new_refresh = token("refresh_token");
+    let access_token = token("access_token");
+    if new_refresh.is_none() && access_token.is_none() {
+        return None;
+    }
+    let oauth = blob.get_mut("claudeAiOauth")?.as_object_mut()?;
+    if let Some(new_refresh) = new_refresh {
         oauth.insert("refreshToken".into(), json!(new_refresh));
     }
-    if let Some(scope) = resp.get("scope").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+    if let Some(access_token) = access_token {
+        oauth.insert("accessToken".into(), json!(access_token));
+    }
+    // No real lifetime is near 1e11 seconds, and the comparisons refuse
+    // infinity (a huge integer parses to it): a bad value must not stamp
+    // the login good, nor lose the successor to an arithmetic trap.
+    let expires_in = resp.get("expires_in").and_then(Value::as_f64).filter(|x| *x > 0.0 && *x < 1e11);
+    let expires_at = match (access_token.is_some(), expires_in) {
+        (true, Some(secs)) => now_ms + (secs * 1000.0) as i64,
+        _ => match oauth.get("expiresAt").and_then(Value::as_f64).filter(|x| x.is_finite()) {
+            Some(old) => now_ms.max((old as i64).saturating_add(1)),
+            None => now_ms,
+        },
+    };
+    oauth.insert("expiresAt".into(), json!(expires_at));
+    if let Some(scope) = token("scope") {
         let scopes: Vec<Value> = scope.split_whitespace().map(|s| json!(s)).collect();
         oauth.insert("scopes".into(), Value::Array(scopes));
     }
-    let token_account = nonempty(sub(&resp, "account", "uuid")).map(|uuid| Identity {
+    let token_account = nonempty(sub(resp, "account", "uuid")).map(|uuid| Identity {
         uuid,
-        email: sub(&resp, "account", "email_address").and_then(Value::as_str).map(str::to_string),
-        organization_uuid: sub(&resp, "organization", "uuid").and_then(Value::as_str).map(str::to_string),
+        email: sub(resp, "account", "email_address").and_then(Value::as_str).map(str::to_string),
+        organization_uuid: sub(resp, "organization", "uuid").and_then(Value::as_str).map(str::to_string),
     });
-    RefreshOutcome {
-        credentials: Some(Value::Object(blob).to_string()),
-        error: None,
-        token_account,
-        consumed_fp: Some(fp),
-        stashed: false,
-    }
+    Some((Value::Object(blob).to_string(), token_account))
 }
 
 // -- identity and plan --------------------------------------------------------
@@ -412,4 +442,126 @@ pub fn fetch_plan(access_token: &str) -> Result<PlanAnswer, Option<f64>> {
         account_uuid: nonempty(sub(&profile, "account", "uuid")),
         organization_uuid: nonempty(org.get("uuid")),
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn blob(oauth: Value) -> Object {
+        let Value::Object(map) = json!({"claudeAiOauth": oauth}) else { unreachable!() };
+        map
+    }
+
+    fn stored(expires_at: Option<Value>) -> Object {
+        let mut oauth = json!({
+            "accessToken": "old-access",
+            "refreshToken": "old-refresh",
+            "scopes": ["user:profile"],
+        });
+        if let Some(at) = expires_at {
+            oauth["expiresAt"] = at;
+        }
+        blob(oauth)
+    }
+
+    fn rotated(credentials: &str) -> Value {
+        serde_json::from_str::<Value>(credentials).unwrap()["claudeAiOauth"].clone()
+    }
+
+    #[test]
+    fn a_well_formed_reply_rotates_both_tokens() {
+        let now = creds::now_ms();
+        let (credentials, account) = apply_token_reply(
+            stored(Some(json!(now - 60_000))),
+            &json!({
+                "access_token": "new-access", "refresh_token": "new-refresh", "expires_in": 3600,
+                "scope": "user:profile user:inference",
+                "account": {"uuid": "uuid-1", "email_address": "a@x.com"},
+                "organization": {"uuid": "org-1"},
+            }),
+            now,
+        )
+        .unwrap();
+        let oauth = rotated(&credentials);
+        assert_eq!(oauth["accessToken"], "new-access");
+        assert_eq!(oauth["refreshToken"], "new-refresh");
+        assert_eq!(oauth["expiresAt"].as_i64(), Some(now + 3_600_000));
+        assert_eq!(oauth["scopes"], json!(["user:profile", "user:inference"]));
+        let account = account.unwrap();
+        assert_eq!(account.uuid, "uuid-1");
+        assert_eq!(account.organization_uuid.as_deref(), Some("org-1"));
+        assert!(!creds::is_access_token_expired(&credentials));
+    }
+
+    #[test]
+    fn a_malformed_200_body_still_keeps_the_new_refresh_token() {
+        // A 200 has consumed the grant whatever the body's shape, so the
+        // new refresh token is kept and the login reads as expired, which
+        // makes the next use refresh instead of re-POSTing the spent token.
+        let huge = serde_json::from_str::<Value>(&format!("{{\"expires_in\": 1{}}}", "0".repeat(400))).unwrap();
+        let cases: [(Value, &str); 4] = [
+            // No access token: the old one must not get the new lifetime.
+            (json!({"expires_in": 3600}), "old-access"),
+            (json!({"access_token": "new-access", "expires_in": "soon"}), "new-access"),
+            // An integer too large for a float must not lose the successor.
+            (json!({"access_token": "new-access", "expires_in": huge["expires_in"]}), "new-access"),
+            // No real lifetime is this long: it must not stamp the login good.
+            (json!({"access_token": "new-access", "expires_in": 5e11}), "new-access"),
+        ];
+        for (mut fields, access_token) in cases {
+            let mut resp = json!({"refresh_token": "new-refresh"});
+            resp.as_object_mut().unwrap().append(fields.as_object_mut().unwrap());
+            let now = creds::now_ms();
+            let (credentials, _) = apply_token_reply(stored(Some(json!(now - 60_000))), &resp, now)
+                .unwrap_or_else(|| panic!("successor lost for {resp}"));
+            let oauth = rotated(&credentials);
+            assert_eq!(oauth["refreshToken"], "new-refresh", "{resp}");
+            assert_eq!(oauth["accessToken"], access_token, "{resp}");
+            assert!(creds::is_access_token_expired(&credentials), "{resp}");
+        }
+    }
+
+    #[test]
+    fn a_kept_refresh_token_is_stored_newer() {
+        // The higher `expiresAt` marks the newer login, so the stored value
+        // sorts after a number it replaces. It reads as expired where that
+        // one had passed or was about to, or where there was no number.
+        let cases: [(Option<i64>, Value, bool); 4] = [
+            (Some(-60_000), json!({}), true),
+            (Some(120_000), json!({}), true),
+            (Some(3_600_000), json!({}), false),
+            (Some(-60_000), json!({"access_token": "new-access", "expires_in": -3600}), true),
+        ];
+        for (delta, mut fields, reads_expired) in cases {
+            let now = creds::now_ms();
+            let old_at = delta.map(|d| now + d);
+            let mut resp = json!({"refresh_token": "new-refresh", "scope": ["user:profile"]});
+            resp.as_object_mut().unwrap().append(fields.as_object_mut().unwrap());
+            let (credentials, _) = apply_token_reply(stored(old_at.map(|at| json!(at))), &resp, now)
+                .unwrap_or_else(|| panic!("successor lost for {resp}"));
+            let oauth = rotated(&credentials);
+            assert_eq!(oauth["refreshToken"], "new-refresh");
+            // A `scope` that is no string leaves the stored scopes.
+            assert_eq!(oauth["scopes"], json!(["user:profile"]));
+            if let Some(old_at) = old_at {
+                assert!(oauth["expiresAt"].as_i64().unwrap() > old_at, "{resp}");
+            }
+            assert_eq!(creds::is_access_token_expired(&credentials), reads_expired, "{resp}");
+        }
+        for old in [None, Some(json!("soon"))] {
+            let now = creds::now_ms();
+            let (credentials, _) =
+                apply_token_reply(stored(old), &json!({"refresh_token": "new-refresh"}), now).unwrap();
+            assert!(creds::is_access_token_expired(&credentials));
+        }
+    }
+
+    #[test]
+    fn a_200_with_no_token_is_a_failure() {
+        let now = creds::now_ms();
+        for body in [json!([]), json!({"access_token": "", "refresh_token": "", "expires_in": 3600}), json!("x")] {
+            assert!(apply_token_reply(stored(Some(json!(now))), &body, now).is_none(), "{body}");
+        }
+    }
 }

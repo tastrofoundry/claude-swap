@@ -277,8 +277,61 @@ impl App {
         self.attribute_live_read(roster, label_slot, active, cached, None)
     }
 
+    /// Whether a probe in this process found this lineage not to be the
+    /// slot's.
+    pub fn confirmed_foreign(&self, roster: &Roster, num: &str, email: &str, fingerprint: &str) -> bool {
+        self.verdict(&self.lineage_key(roster, num, email, fingerprint)) == Some(false)
+    }
+
+    /// The one slot whose stored login the stamps show `live` to be a newer
+    /// generation of, for a login without ids that no backup holds — as a
+    /// renewal by Claude Code leaves it, under a config naming another
+    /// account. The stamps alone are asked: a slot a lookup in this process
+    /// ruled out is never named. `skip` is left out of the answer, though a
+    /// stamp it shares still rules the answer out. `reads` holds every
+    /// slot's backup as `(bytes, unreadable)`; a slot missing from it
+    /// counts as unreadable, so nothing is named beside an unseen backup.
+    pub fn stamp_slot(
+        &self,
+        roster: &Roster,
+        live: &str,
+        reads: &std::collections::HashMap<String, (String, bool)>,
+        skip: Option<&str>,
+    ) -> Option<String> {
+        let live_oauth = creds::extract_oauth_data(live)?;
+        if live_oauth.get("refreshTokenExpiresAt").is_none_or(|v| v.is_null()) {
+            return None; // nothing to compare
+        }
+        let fingerprint = Self::fp(live);
+        let backup_of = |num: &str| reads.get(num).map_or_else(|| (String::new(), true), Clone::clone);
+        for num in roster.numbers() {
+            if Some(num.as_str()) == skip {
+                continue;
+            }
+            let (backup, _) = backup_of(&num);
+            let others: Vec<(String, bool)> =
+                roster.numbers().into_iter().filter(|n| *n != num).map(|n| backup_of(&n)).collect();
+            let other_refs: Vec<(&str, bool)> = others.iter().map(|(b, u)| (b.as_str(), *u)).collect();
+            if creds::live_is_newer_generation(&live_oauth, &backup, &other_refs)
+                && !self.confirmed_foreign(roster, &num, &roster.email(&num), &fingerprint)
+            {
+                return Some(num);
+            }
+        }
+        None
+    }
+
     /// The decision behind [`App::active_slot`]. `label_backup` is the
     /// labelled slot's stored login when the caller already read it.
+    ///
+    /// The login decides, in this order: the account ids it carries, when
+    /// they fit one slot; the stored backup that holds its lineage (the
+    /// labelled slot's if it does, else another slot's if exactly one
+    /// does); for a login without ids that no backup holds, another slot
+    /// whose login the stamps show it to be a newer generation of
+    /// ([`App::stamp_slot`]); and at last the label. A slot the ids rule
+    /// out is never the answer, and the answer is `None` when that leaves
+    /// no slot.
     fn attribute_live_read(
         &self,
         roster: &Roster,
@@ -292,33 +345,52 @@ impl App {
             _ => return label_slot,
         };
         let numbers = roster.numbers();
+        let ids = creds::login_account_ids(live);
         let mut ruled_out: Vec<&String> = Vec::new();
-        if let Some((account, org)) = creds::login_account_ids(live) {
-            if let Some(owner) = roster.slot_for_login_ids(&account, &org) {
+        if let Some((account, org)) = &ids {
+            if let Some(owner) = roster.slot_for_login_ids(account, org) {
                 return Some(owner);
             }
-            ruled_out = numbers.iter().filter(|n| roster.login_ids_fit(n, &account, &org) == Some(false)).collect();
+            ruled_out = numbers.iter().filter(|n| roster.login_ids_fit(n, account, org) == Some(false)).collect();
         }
         // An absent or unreadable backup holds nothing.
-        let holds = |(backup, unreadable): (String, bool)| !unreadable && creds::same_lineage(live, &backup);
+        let holds = |backup: &str, unreadable: bool| !unreadable && creds::same_lineage(live, backup);
+        let mut reads: std::collections::HashMap<String, (String, bool)> = std::collections::HashMap::new();
         let label_ruled_out = label_slot.as_ref().is_some_and(|l| ruled_out.contains(&l));
         if let Some(label) = label_slot.as_deref().filter(|_| !label_ruled_out) {
-            if holds(label_backup.unwrap_or_else(|| self.read_backup_for(roster, label, cached))) {
+            let read = label_backup.unwrap_or_else(|| self.read_backup_for(roster, label, cached));
+            if holds(&read.0, read.1) {
                 return label_slot;
             }
+            reads.insert(label.to_string(), read);
         }
         // Every other candidate at once, for the same reason as above.
         let others: Vec<&String> =
             numbers.iter().filter(|n| Some(*n) != label_slot.as_ref() && !ruled_out.contains(n)).collect();
-        let holders: Vec<&String> = std::thread::scope(|scope| {
-            let reads: Vec<_> = others
+        let mut holders: Vec<String> = Vec::new();
+        std::thread::scope(|scope| {
+            let spawned: Vec<_> = others
                 .iter()
                 .map(|num| (*num, scope.spawn(move || self.read_backup_for(roster, num, cached))))
                 .collect();
-            reads.into_iter().filter_map(|(num, read)| holds(read.join().ok()?).then_some(num)).collect()
+            for (num, read) in spawned {
+                if let Ok(read) = read.join() {
+                    if holds(&read.0, read.1) {
+                        holders.push(num.clone());
+                    }
+                    reads.insert(num.clone(), read);
+                }
+            }
         });
         if holders.len() == 1 {
-            return Some(holders[0].clone());
+            return holders.into_iter().next();
+        }
+        if ids.is_none() && holders.is_empty() {
+            // The labelled slot is the answer below either way, unless the
+            // stamps name the login's own account.
+            if let Some(named) = self.stamp_slot(roster, live, &reads, label_slot.as_deref()) {
+                return Some(named);
+            }
         }
         if label_ruled_out {
             None
@@ -653,4 +725,94 @@ pub fn running_in_container() -> bool {
         }
     }
     false
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::collections::HashMap;
+
+    fn test_app(dir: &std::path::Path) -> App {
+        let paths = crate::paths::DataPaths::new(dir.join("data"));
+        App {
+            platform: crate::platform::Platform::Linux,
+            store: crate::store::CredentialStore::new(
+                crate::platform::Platform::Linux,
+                paths.clone(),
+                Box::new(crate::keychain::DirKeychain::new(&dir.join("kc"))),
+            ),
+            usage: crate::usage_store::UsageStore::new(&paths.cache_dir),
+            settings: crate::settings::Settings::load(&paths.root),
+            paths,
+            verdicts: std::sync::Mutex::new(HashMap::new()),
+            session_login_looks: std::sync::Mutex::new(HashMap::new()),
+        }
+    }
+
+    /// Login stamps of two sign-ins, far apart.
+    const LINE_1: i64 = 9_000_000_000_000;
+    const LINE_2: i64 = LINE_1 - 86_400_000;
+
+    fn login(token: &str, expires_at: i64, stamp: Option<i64>) -> String {
+        let mut oauth = json!({
+            "accessToken": format!("at-{token}"), "refreshToken": format!("rt-{token}"),
+            "expiresAt": expires_at,
+        });
+        if let Some(stamp) = stamp {
+            oauth["refreshTokenExpiresAt"] = json!(stamp);
+        }
+        json!({"claudeAiOauth": oauth}).to_string()
+    }
+
+    fn roster_and_reads(stored: &[(&str, String)]) -> (Roster, HashMap<String, (String, bool)>) {
+        let mut roster = Roster::empty();
+        let mut reads = HashMap::new();
+        for (num, backup) in stored {
+            roster
+                .accounts_mut()
+                .insert(num.to_string(), json!({"email": format!("{num}@x.com"), "uuid": format!("uuid-{num}")}));
+            reads.insert(num.to_string(), (backup.clone(), false));
+        }
+        (roster, reads)
+    }
+
+    #[test]
+    fn stamps_name_the_renewed_logins_own_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let (roster, reads) = roster_and_reads(&[
+            ("1", login("1", 500, Some(LINE_1))),
+            ("2", login("2", 500, Some(LINE_2))),
+            ("3", login("3", 500, Some(LINE_1 - 172_800_000))),
+        ]);
+        let live = login("3-renewed", 2000, Some(LINE_1 - 172_800_000 + 300));
+        assert_eq!(app.stamp_slot(&roster, &live, &reads, Some("1")).as_deref(), Some("3"));
+
+        // No stamp on the live login: nothing is named.
+        assert_eq!(app.stamp_slot(&roster, &login("x", 2000, None), &reads, Some("1")), None);
+
+        // A backup that cannot be read might hold the same stamp.
+        let mut unreadable = reads.clone();
+        unreadable.insert("2".into(), (String::new(), true));
+        assert_eq!(app.stamp_slot(&roster, &live, &unreadable, Some("1")), None);
+
+        // The skipped slot sharing the stamp rules the answer out too.
+        let (roster, reads) =
+            roster_and_reads(&[("1", login("1", 500, Some(LINE_2 + 100))), ("2", login("2", 500, Some(LINE_2)))]);
+        let live = login("2-renewed", 2000, Some(LINE_2 + 300));
+        assert_eq!(app.stamp_slot(&roster, &live, &reads, Some("1")), None);
+    }
+
+    #[test]
+    fn stamps_do_not_name_a_slot_a_lookup_ruled_out() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let (roster, reads) =
+            roster_and_reads(&[("1", login("1", 500, Some(LINE_1))), ("2", login("2", 500, Some(LINE_2)))]);
+        let live = login("x", 2000, Some(LINE_2 + 300));
+        // An earlier probe found this lineage not to be slot 2's.
+        app.set_verdict(app.lineage_key(&roster, "2", "2@x.com", &App::fp(&live)), false);
+        assert_eq!(app.stamp_slot(&roster, &live, &reads, Some("1")), None);
+    }
 }

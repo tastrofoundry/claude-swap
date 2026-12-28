@@ -170,6 +170,9 @@ fn error_note(kind: &str) -> String {
         "stash-unreadable" => "this slot's stashed successor is unreadable — unlock the keychain or fix the file, \
                                then retry; `cswap unclaimed` inspects it"
             .into(),
+        "stash-write-failed" => "a refreshed login set aside for this slot could not be written back; fix the \
+                                 storage failure, then retry"
+            .into(),
         "live-login" => {
             "the live login is this account's, so Claude Code renews it — switch to this account to realign".into()
         }
