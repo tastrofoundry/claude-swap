@@ -2,7 +2,7 @@
 
 A fast multi-account switcher for Claude Code, in a single binary.
 
-`cswap` is a Rust port of [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol, following its 1.7.0 release. It keeps the same commands, the same data directory and the same file formats, so the two tools are drop-in replacements for each other: install `cswap` next to an existing claude-swap setup and it picks up your accounts as they are.
+`cswap` is a Rust port of [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol. It targets the shared data formats of [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/releases/tag/v1.9.0). Existing accounts, aliases, settings and usage readings are available without importing them. See [compatibility](#compatibility-with-claude-swap) for differences.
 
 - Switch between Claude accounts without logging out.
 - See every account's plan, 5-hour and 7-day usage and reset times at a glance.
@@ -70,7 +70,9 @@ You usually don't need to restart Claude Code. On Linux the new account takes ef
 ```bash
 cswap list             # every account: plan, 5h / 7d usage, reset times
 cswap status           # the active account
-cswap watch            # the list, refreshed live (also: bare `cswap`)
+cswap                  # account overview and action menu
+cswap tui --cached     # read-only dashboard, local readings only
+cswap watch            # dashboard with scheduled usage checks
 cswap list --cached    # stored readings only: no network, no token refresh, nothing written
 cswap list --usable-first  # usable accounts first, then those at a limit by when it resets
 cswap tokens           # tokens sent and received per prompt, from this computer's logs
@@ -95,30 +97,76 @@ Usage readings are cached and refreshed every few minutes: faster for the accoun
 
 `cswap tokens` counts what Claude Code's own session logs on this computer record: tokens sent and received per prompt, credited to the account that was active when each request went out. Only counts are kept, never the text of a prompt or a reply. The per-account split is an estimate; the usage figures above are the server's.
 
-### Automatic switching
+### Keyboard dashboard
 
-```bash
-cswap auto                           # foreground loop
-cswap auto --threshold 90            # switch earlier (default 99.9%)
-cswap auto --weekly-threshold 97     # a separate line for the 7-day and per-model windows
-cswap auto --model none              # ignore per-model weekly limits (default: all)
-cswap auto --strategy best           # land on the most quota left (default: weekly-first)
-cswap auto --once                    # single check, for cron
-cswap auto --dry-run                 # log what it would do, never switch
+On macOS and Linux, `cswap` or `cswap tui` opens the account overview and menu. Use ↑/↓ or `j`/`k` to choose an action and Enter to open it. The home screen reads local data and sleeps until you press a key. Press `f` to refresh due readings.
+
+**To enable Auto**, choose **Auto-switch view** or press `g`. The view starts in **DRY-RUN** and checks usage without switching. Press `l` (lowercase L), then `y` to go **LIVE**. Press `l` again to return to dry-run, or Esc to stop the engine and return to the menu. The command `cswap tui --auto` starts live immediately.
+
+```text
+    1  work (work@example.com)   ● active   · Max
+       5h ━━━━━━━━━━━━━━━━━━━╸───────┃──  65%  resets 2h 47m · 20:39
+       7d ━━━━━━━━━━━━━━━━━━╸────────┃──  62%  resets 5d  (ahead of pace)
+
+    2  personal (personal@example.com)   5h 18% · 7d 55% (ahead)
+
+─────────────────────────────────────────────────────────────────────
+
+   menu
+
+ > Switch account...
+   Watch accounts
+   Auto-switch view
+   Add account...
+   Disable / enable account...
+   Remove account...
+   Theme...
+   Quit
+
+ ↑↓ Move   Enter Open   s Switch accounts   w Watch   g Auto   q Quit
 ```
 
-By default it uses each account to the end of its quota, then moves to the account whose weekly window resets soonest, because weekly quota left unused at its reset is lost.
+The vertical tick on a usage bar marks its switching threshold. Green turns to amber at 70% and red at 90%. Dim readings are stale. Reset times include a local clock when there’s room.
 
-**It switches the moment Claude Code hits a limit.** The usage endpoint can only be read about 30 times an hour per account, far too rarely to catch the moment an account runs out. But Claude Code records every quota refusal in its session log, with the limit and its reset time. `cswap auto` reads the end of the running sessions' logs every 5 seconds (no requests, and only that record is parsed, never your prompts or replies) and switches at once. Turn it off with `cswap config set autoswitch.limitWatch false`.
+**(ahead)** means weekly usage is at least 15 percentage points above the fraction of the week elapsed when the reading was taken. The first 24 hours are excluded. Watch expands each account and shows **(ahead of pace)** on weekly and per-model bars. A full model window shows **(!)**.
 
-**A spent model limit counts.** If the active account's Fable weekly limit is used up, it switches even when the account-wide week still has room, and it never lands on an account whose model limit is spent. `--model Fable` narrows this to named models; `--model none` turns it off.
+Auto shows the current thresholds, polling interval and recent decisions. It orders other enabled accounts by headroom against their own thresholds and shows the limiting window. The configured strategy and eligibility checks determine the actual switch.
 
-**It reads usage more often close to the line.** Within 5 points of its switch line, while Claude Code is working, the active account is read every 2 minutes; within 2 points, every minute (`autoswitch.nearLimitIntervalSeconds`). It stops short of the endpoint's hourly budget, since overrunning that blocks usage reads for up to an hour.
+For a little motion, choose **Theme → ASCII animation** and press Enter. A tiny cat blinks when you move through the menu. The animation stops after four frames. It starts off each time you launch the dashboard.
+
+| View | Controls |
+|---|---|
+| Switch (`s`) | Choose an account, press Enter and confirm with `y`. A successful switch returns to the menu. |
+| Watch (`w`) | Press `s` to select an account, then Enter and `y` to switch and keep watching. Esc cancels selection. |
+| Auto (`g`) | Press `t`, adjust with ←/→ and press Enter to apply the threshold for this visit only. |
+| Account views | `o` changes sort order, `d` toggles details, `?` opens help. Esc or `q` goes back. |
+| Home | `q` quits. Account management uses the existing terminal prompts. |
+
+`--cached` disables switching and network refreshes. `watch` and `tui --interval N` opt into scheduled refreshes. The dashboard uses the shared usage cache and respects backoff. Mouse selection stays with your terminal. With piped output, `tui` prints a single local snapshot.
+
+### Automatic switching
+
+Automatic switching requires `cswap auto` or the explicit `--auto` flag. The defaults match Claude Swap 1.9.0 for the switch threshold (90%), strategy (`best`) and model limits (account-wide only). Existing settings and account overrides take precedence.
+
+**Account policy.** Compatibility does not establish permission to automate subscription usage. Anthropic restricts automated access and third-party credential handling. Review the [Consumer Terms](https://www.anthropic.com/legal/consumer-terms) and [Claude Code authentication rules](https://code.claude.com/docs/en/legal-and-compliance) before using this tool. Avoid rotating accounts to get around usage limits. For the lowest exposure, use Claude Code’s own sign-in and supported billing options.
+
+```bash
+cswap auto --dry-run                 # inspect decisions without switching
+cswap auto --once                    # single check, can switch
+cswap tui --auto                     # interactive dashboard with automatic switching
+cswap auto --threshold 85            # set a lower switch line for this run
+cswap auto --weekly-threshold 97     # separate weekly line
+cswap auto --model all               # include per-model limits
+```
+
+Only one Rust auto-switch engine runs live per data directory. A second stays on standby and retries on each tick. A blocked `auto --once` exits with code 3. This also coordinates with upstream builds that use `.auto-live.lock`. Claude Swap 1.9.0 predates that lock, so run only one live engine when using that release.
+
+Two Rust features are off by default. `autoswitch.limitWatch` enables local checks for quota refusals in session logs. Setting `autoswitch.nearLimitIntervalSeconds` opts into extra polling near a switch line while Claude Code is busy. Unset the key to disable that extra polling.
 
 | Strategy | Switches | Lands on |
 |---|---|---|
-| `weekly-first` (default) | when the active account reaches its threshold or its limit | the account whose weekly window resets soonest and that has room; then the most quota left |
-| `best` | same | the account with the most quota left |
+| `weekly-first` | when the active account reaches its threshold or its limit | the account whose weekly window resets soonest and that has room; then the most quota left |
+| `best` (default) | same | the account with the most quota left |
 | `consume-first` | at the threshold, and earlier whenever an account that resets sooner has room | the account whose weekly window resets soonest |
 | `priority-consume-first` | whenever a higher-tier account is usable | your highest tier (`cswap priority`), then the soonest weekly reset |
 
@@ -144,6 +192,8 @@ cd ~/work/client-app && cswap run   # ...and a bare `run` there uses it
 ```
 
 `--require-session` refuses any launch that would end up as plain `claude` on the default login: the account is already the default one, or no account was given and the directory has no mapping. `cswap rc 2 laptop` is short for `cswap run 2 -- remote-control --name laptop`.
+
+API-key accounts always launch in their own profile. The child process receives the key through `ANTHROPIC_API_KEY`. The launcher clears an inherited `ANTHROPIC_BASE_URL` and stores only Claude Code’s approval suffix in the profile config.
 
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, user-scope MCP servers) and share its chat history, so a conversation started under one account shows up in `--resume` under the others. `--no-share-history` keeps one launch's history to itself.
 
@@ -191,16 +241,15 @@ The data directory holds the account list (`sequence.json`), per-account identit
 
 ## Compatibility with claude-swap
 
-Shared, and interchangeable: the account list, stored credentials, identity backups, settings, the usage cache and its rate-limit bookkeeping, auto-switch state, directory mappings, session profiles, the export file format, and the `--json` output schemas.
+The tools share the account list, stored credentials, identity backups, settings, the usage cache and its rate-limit bookkeeping, auto-switch state, directory mappings, session profiles, the export file format, and the `--json` output schemas.
 
 Different in this port:
 
 | | |
 |---|---|
-| Built-in defaults for `cswap auto` | switch at 99.9% (claude-swap: 90%), land on the soonest weekly reset (`weekly-first`; claude-swap: `best`), count every per-model weekly limit (claude-swap: none). Both tools read the same `settings.json`, so a value set there applies to both; an unset one falls back to each tool's own default |
-| Limit watch | new: `cswap auto` switches as soon as Claude Code logs a quota refusal, and `list` / `switch` take those reports into account |
+| Extra monitoring | Optional limit watch and near-limit polling, both off by default |
 | `cswap desktop` | macOS only; the Windows half is not ported |
-| Interactive dashboard | `cswap watch` redraws the `list` view; the full-screen TUI is not ported |
+| Interactive dashboard | Built-in keyboard dashboard on macOS and Linux with its own controls. Bare `cswap` starts from cached data. |
 | macOS menu bar app | not ported |
 | `cswap upgrade` | not ported (reinstall to upgrade) |
 | Setup-token usage via probe requests (`usage.headerProbe`, `usage.fableProbe`) | not ported; setup-token accounts show `usage unavailable`. Readings the Python tool cached this way are still understood |
@@ -209,13 +258,19 @@ Different in this port:
 | Roster edits (`alias`, `threshold`, `disable`, `add`, …) | take the data-directory lock, so they cannot race a running `cswap auto` |
 | Restoring the active login from its stored copy | a live login on an unknown lineage is kept in a safety copy first, instead of being replaced outright |
 | `list --cached`, `status --cached` | new: strictly read-only |
-| `--yes` | new: answers confirmation prompts for `remove`, `purge` and slot overwrites |
+| `--yes` | Both support `remove --yes`. Rust also accepts `--yes` for `purge` and slot changes. |
+
+### Optional Remote Control pin
+
+`cswap pin 2` and `cswap pin --clear` use the original `claude-swap` executable on PATH. Pinning requires version 1.9 or later with its optional `[pin]` extra. The proxy runs locally. Check the installed version with `claude-swap --version`.
+
+After pinning, the account IDs in existing logins can still refer to the pin, even after clearing it. While `pin-proxy/` or an active pin setting exists, cswap passes account operations to the original CLI. Its defaults and supported flags apply. Rust-only `--cached` requests stop without fetching. Debug builds require `CSWAP_ALLOW_REAL_PIN=1` for this handoff except for pin help.
 
 ## Status
 
-Version 0.2, following claude-swap 1.7.0. What has and has not been exercised:
+The compatibility checks use a temporary home and synthetic accounts.
 
-- 321 automated tests, most of them end to end: the real binary driven in a sandbox with a temporary home, a stand-in Keychain and a local mock of the usage, token and profile endpoints. They cover both storage backends, every switch outcome (including rollback, foreign and wiped credentials), which account is active when the config and the live login disagree, when a refresh token may be spent (and that a failed or redirected request spends none), quarantine and its recovery, the auto-switch strategies, session mode, sign-in, export/import, and reading data written by the Python tool.
+- The automated suite includes end-to-end tests with the real binary running in a sandbox with a temporary home, a stand-in Keychain and a local mock of the usage, token and profile endpoints. They cover both storage backends, every switch outcome (including rollback, foreign and wiped credentials), which account is active when the config and the live login disagree, when a refresh token may be spent (and that a failed or redirected request spends none), quarantine and its recovery, the auto-switch strategies, session mode, sign-in, export/import, and reading data written by the Python tool.
 - `cswap tokens` is additionally compared with claude-swap's own ledger: on randomised transcripts during development (same report, same `--json`, same cache, each continuing from the other's), and once on a real week of logs.
 - Verified by hand on macOS against a real 12-account claude-swap setup: reading the Keychain and all state files (`list --cached`, `status --cached`, with the data directory unchanged afterwards), and a write/read/delete round trip through the real Keychain.
 - **Not yet exercised against the real API:** usage fetches and token refreshes have only run against the mock. The request shapes follow claude-swap's, and a rejected or failed refresh is designed to leave stored logins untouched, but treat the first live runs as a trial: start with `cswap list --cached`, then `cswap list`.
@@ -227,6 +282,7 @@ Version 0.2, following claude-swap 1.7.0. What has and has not been exercised:
 
 ```bash
 cargo test                                   # unit and end-to-end tests
+cargo test --test compat -- --ignored         # original claude-swap 1.9+ on PATH
 cargo test -- --ignored real_keychain        # macOS: round-trips a throwaway Keychain item
 cargo clippy --all-targets -- -D warnings
 cargo fmt -- --check

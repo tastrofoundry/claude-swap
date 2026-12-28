@@ -56,6 +56,13 @@ fn drop_slot(app: &App, roster: &mut Roster, num: &str, action: &str) -> Result<
     Ok(())
 }
 
+fn confirm_move(roster: &Roster, old: Option<&str>, num: &str) -> bool {
+    let Some(old) = old else { return true };
+    let answer =
+        style::prompt(&format!("Move {} from slot {old} to slot {num}? [y/N] ", roster.email(old))).unwrap_or_default();
+    matches!(answer.to_lowercase().as_str(), "y" | "yes")
+}
+
 // -- add ------------------------------------------------------------------------
 
 /// Guard for `add`: the stored token must be this account's.
@@ -239,6 +246,10 @@ pub fn add_account(app: &App, slot: Option<i64>, assume_yes: bool, alias: Option
 
     let num = slot.map(|s| s.to_string()).unwrap_or_else(|| roster.next_number().to_string());
     let migrate_from = existing.filter(|old| *old != num);
+    if !assume_yes && !confirm_move(&roster, migrate_from.as_deref(), &num) {
+        crate::out!("{}", dimmed("Cancelled"));
+        return Ok(());
+    }
     let mut displace: Option<(String, String)> = None;
     if let Some(record) = roster.account(&num) {
         let same = jsonio::get_str(record, "email") == identity.email
@@ -285,6 +296,9 @@ pub fn add_account(app: &App, slot: Option<i64>, assume_yes: bool, alias: Option
     }
 
     // Destructive cleanup only now, with the new account's data in memory.
+    if let Some(old) = &migrate_from {
+        session::ensure_no_live_session(&app.paths, old, &roster.email(old), "the move")?;
+    }
     if let Some((d_email, d_org)) = &displace {
         drop_slot(app, &mut roster, &num, "the operation")?;
         app.save_roster(&mut roster)?;
@@ -358,10 +372,24 @@ pub fn add_token(app: &App, token: &str, email: Option<&str>, slot: Option<i64>,
     let _lock = FileLock::acquire(&app.paths.lock_file)?;
     let mut roster = app.roster_migrated()?.unwrap_or_else(Roster::empty);
 
-    let target_slot = slot.unwrap_or_else(|| roster.next_number());
-    let email = email.map(str::to_string).unwrap_or_else(|| {
-        format!("{}-{target_slot}{TOKEN_PLACEHOLDER_DOMAIN}", if is_api_key { "api-key" } else { "setup-token" })
-    });
+    let mut target_slot = slot.unwrap_or_else(|| roster.next_number());
+    let email = if let Some(email) = email {
+        email.to_owned()
+    } else {
+        let label = if is_api_key { "api-key" } else { "setup-token" };
+        loop {
+            let name = format!("{label}-{target_slot}{TOKEN_PLACEHOLDER_DOMAIN}");
+            let num = target_slot.to_string();
+            let other = roster.find_slot(&name, "").filter(|n| n != &num);
+            if slot.is_some() && other.is_some() {
+                return Err(Error::Validation(format!("{name} belongs to another slot. Supply --email.")));
+            }
+            if other.is_none() && (slot.is_some() || !roster.has(&num)) {
+                break name;
+            }
+            target_slot = target_slot.checked_add(1).ok_or_else(|| Error::Validation("No free slot".into()))?;
+        }
+    };
     let existing = roster.find_slot(&email, "");
     if let Some(found) = &existing {
         // Identity is (email, org) only, so two kinds under one email could
@@ -397,6 +425,10 @@ pub fn add_token(app: &App, token: &str, email: Option<&str>, slot: Option<i64>,
 
     let num = target_slot.to_string();
     let migrate_from = existing.filter(|old| *old != num);
+    if !assume_yes && !confirm_move(&roster, migrate_from.as_deref(), &num) {
+        crate::out!("{}", dimmed("Cancelled"));
+        return Ok(());
+    }
     let mut displace: Option<(String, String)> = None;
     if let Some(record) = roster.account(&num) {
         let same = jsonio::get_str(record, "email") == email && jsonio::get_str(record, "organizationUuid").is_empty();
@@ -426,6 +458,9 @@ pub fn add_token(app: &App, token: &str, email: Option<&str>, slot: Option<i64>,
                 carried.insert(k, v);
             }
         }
+    }
+    if let Some(old) = &migrate_from {
+        session::ensure_no_live_session(&app.paths, old, &roster.email(old), "the move")?;
     }
     if let Some((d_email, d_org)) = &displace {
         drop_slot(app, &mut roster, &num, "the operation")?;
@@ -494,13 +529,28 @@ pub fn resolve_interactive(roster: &Roster, identifier: &str, verb: &str) -> Res
 
 /// `cswap remove <NUM|EMAIL|ALIAS>`.
 pub fn remove_account(app: &App, identifier: &str, assume_yes: bool) -> Result<()> {
+    remove_checked(app, identifier, assume_yes, None)
+}
+
+pub fn remove_checked(
+    app: &App,
+    identifier: &str,
+    assume_yes: bool,
+    expected: Option<(&str, &str, &str)>,
+) -> Result<()> {
     app.refuse_session_shell()?;
     let roster = app.roster_required()?;
     let Some(num) = resolve_interactive(&roster, identifier, "remove")? else {
         return Ok(());
     };
     let email = roster.email(&num);
+    if expected.is_some_and(|(email, org, uuid)| {
+        roster.email(&num) != email || roster.org_uuid(&num) != org || roster.uuid(&num) != uuid
+    }) {
+        return Err(Error::Validation("Account changed. Refresh and select it again.".into()));
+    }
     let org = roster.org_uuid(&num);
+    let uuid = roster.uuid(&num);
     // Its Claude Desktop folder goes with the account, so the removal is
     // refused here, before the question, while that window is open.
     let desktop_dir = desktop::profile_dir(&app.paths, &email, &org);
@@ -521,7 +571,7 @@ pub fn remove_account(app: &App, identifier: &str, assume_yes: bool) -> Result<(
         }
     }
     let (_lock, mut roster) = lock_roster(app)?;
-    if !roster.has(&num) || roster.email(&num) != email {
+    if !roster.has(&num) || roster.email(&num) != email || roster.org_uuid(&num) != org || roster.uuid(&num) != uuid {
         return Err(Error::AccountNotFound(format!("Account-{num} does not exist")));
     }
     // The desktop folder goes first: a window opened since the check above
@@ -674,8 +724,22 @@ pub fn set_priority(app: &App, identifier: &str, raw: Option<&str>) -> Result<()
 }
 
 pub fn set_disabled(app: &App, identifier: &str, disabled: bool) -> Result<()> {
+    set_disabled_checked(app, identifier, disabled, None)
+}
+
+pub fn set_disabled_checked(
+    app: &App,
+    identifier: &str,
+    disabled: bool,
+    expected: Option<(&str, &str, &str)>,
+) -> Result<()> {
     let (_lock, mut roster) = lock_roster(app)?;
     let num = roster.resolve_existing(identifier)?;
+    if expected.is_some_and(|(email, org, uuid)| {
+        roster.email(&num) != email || roster.org_uuid(&num) != org || roster.uuid(&num) != uuid
+    }) {
+        return Err(Error::Validation("Account changed. Refresh and select it again.".into()));
+    }
     let email = roster.email(&num);
     if roster.disabled(&num) == disabled {
         crate::out!(
@@ -692,6 +756,7 @@ pub fn set_disabled(app: &App, identifier: &str, disabled: bool) -> Result<()> {
         }
     }
     app.save_roster(&mut roster)?;
+    drop(_lock);
     if disabled {
         crate::out!("{} Account-{num} ({email}).", accent("Disabled"));
         if roster.active_number().map(|n| n.to_string()).as_deref() == Some(num.as_str()) {
@@ -808,6 +873,11 @@ fn relocate_session(app: &App, from: &str, to: &str, email: &str) {
 }
 
 fn swap_locked(app: &App, roster: &mut Roster, a: &str, b: &str) -> Result<()> {
+    // Adoption may update a profile. Check both slots before touching either.
+    for num in [a, b] {
+        session::ensure_no_live_session(&app.paths, num, &roster.email(num), "swap")?;
+        refresh::ensure_no_refresh_in_flight(app, num, "swap")?;
+    }
     // Capture what exited sessions rotated before the backups move.
     let da = read_slot(app, roster, a, "swap")?;
     let db = read_slot(app, roster, b, "swap")?;

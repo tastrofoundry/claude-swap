@@ -141,6 +141,10 @@ pub struct Engine<'a> {
     app: &'a App,
     settings: AutoSettings,
     dry_run: bool,
+    live_lock: Option<FileLock>,
+    standby: bool,
+    dashboard: bool,
+    last_event: Option<std::cell::RefCell<String>>,
     json: bool,
     unhealthy_ticks: i64,
     idle_hold_since: Option<f64>,
@@ -159,17 +163,39 @@ pub struct Engine<'a> {
     attribution_floor: f64,
 }
 
+// A closed output pipe should stop the engine between switches, without
+// panicking while it still owns a lock.
+fn write_event(line: std::fmt::Arguments<'_>) {
+    use std::io::Write;
+    if writeln!(std::io::stdout().lock(), "{line}").is_err() {
+        STOP.store(true, Ordering::SeqCst);
+    }
+}
+
 static STOP: AtomicBool = AtomicBool::new(false);
+static SCREEN_ACTIVE: AtomicBool = AtomicBool::new(false);
 static INTERRUPTED: AtomicBool = AtomicBool::new(false);
 
 #[cfg(unix)]
 extern "C" fn on_signal(signal: libc::c_int) {
-    if signal == libc::SIGINT && INTERRUPTED.swap(true, Ordering::SeqCst) {
+    if signal == libc::SIGINT && INTERRUPTED.swap(true, Ordering::SeqCst) && !SCREEN_ACTIVE.load(Ordering::Relaxed) {
         // A second Ctrl-C while a tick is still in flight: leave now.
         // SAFETY: _exit is async-signal-safe.
         unsafe { libc::_exit(130) };
     }
     STOP.store(true, Ordering::SeqCst);
+    crate::terminal::wake();
+}
+
+#[cfg(unix)]
+pub fn start_dashboard() {
+    SCREEN_ACTIVE.store(true, Ordering::Relaxed);
+    install_signal_handlers();
+}
+
+#[cfg(unix)]
+pub fn stopping() -> bool {
+    STOP.load(Ordering::SeqCst)
 }
 
 fn install_signal_handlers() {
@@ -177,6 +203,7 @@ fn install_signal_handlers() {
     // SAFETY: the handler only touches atomics and calls _exit.
     unsafe {
         libc::signal(libc::SIGINT, on_signal as *const () as libc::sighandler_t);
+        libc::signal(libc::SIGHUP, on_signal as *const () as libc::sighandler_t);
         libc::signal(libc::SIGTERM, on_signal as *const () as libc::sighandler_t);
     }
 }
@@ -191,6 +218,10 @@ impl<'a> Engine<'a> {
             app,
             settings,
             dry_run,
+            live_lock: None,
+            standby: false,
+            dashboard: false,
+            last_event: None,
             json,
             unhealthy_ticks: 0,
             idle_hold_since: None,
@@ -253,7 +284,7 @@ impl<'a> Engine<'a> {
             for (k, v) in fields {
                 event.insert(k, v);
             }
-            println!("{}", Value::Object(event));
+            write_event(format_args!("{}", Value::Object(event)));
             return;
         }
         let text = |key: &str| fields.get(key).and_then(Value::as_str).unwrap_or("").to_string();
@@ -313,7 +344,11 @@ impl<'a> Engine<'a> {
             "config-warning" => format!("warning: {}", text("message")),
             other => other.to_string(),
         };
-        println!("{}  {line}", chrono::Local::now().format("%H:%M:%S"));
+        if let Some(event) = &self.last_event {
+            *event.borrow_mut() = line;
+            return;
+        }
+        write_event(format_args!("{}  {line}", chrono::Local::now().format("%H:%M:%S")));
     }
 
     fn poll_line(&self, fields: &Object) -> String {
@@ -423,8 +458,9 @@ impl<'a> Engine<'a> {
             let email = roster.email(num);
             if email.is_empty() || email != stored_email {
                 released.push((num.clone(), stored_email.to_string(), "account-replaced"));
-            } else if self.stored_fingerprint(roster, num).as_deref()
-                != entry.get("refreshTokenFingerprint").and_then(Value::as_str)
+            } else if self
+                .stored_fingerprint(roster, num)
+                .is_some_and(|fp| Some(fp.as_str()) != entry.get("refreshTokenFingerprint").and_then(Value::as_str))
             {
                 released.push((num.clone(), email, "credentials-replaced"));
             }
@@ -628,7 +664,7 @@ impl<'a> Engine<'a> {
             weekly: self.settings.weekly_threshold,
             models: self.settings.models(),
             near_limit_interval: self.settings.near_limit_interval_seconds,
-            busy: collect::claude_is_busy(),
+            busy: self.settings.near_limit_interval_seconds > 0.0 && collect::claude_is_busy(),
         }
     }
 
@@ -676,7 +712,7 @@ impl<'a> Engine<'a> {
         let pre = collect::collect(self.app, roster, &Scope::None, ReserveMode::Scheduled, &self.poll_inputs(roster));
         let now = pre.taken_at;
         let mut nominated: HashSet<String> = HashSet::from([current.to_string()]);
-        if self.idle_hold_since.is_none() {
+        if self.idle_hold_since.is_none_or(|t| now - t > IDLE_HOLD_MAX_S) {
             let alternate = Self::due_candidate(candidates, &pre.entries, now).or_else(|| {
                 let disabled: Vec<String> = roster
                     .numbers()
@@ -713,7 +749,7 @@ impl<'a> Engine<'a> {
                 .is_some_and(|h| h <= 0.0);
             // A spent account with a long plan is waiting for its reset.
             let parked = entry.next_poll_at.is_some_and(|t| t > now)
-                && entry.poll_interval_s.is_some_and(|i| i > 600.0)
+                && entry.poll_interval_s.is_some_and(|i| i >= 600.0)
                 && spent;
             if !parked {
                 wanted.insert(n.clone());
@@ -985,7 +1021,7 @@ impl<'a> Engine<'a> {
         }
         let email = roster.email(num);
         let dir = session::session_dir(&self.app.paths, num, &email);
-        if !session::scan_live_sessions(&dir).0.is_empty() {
+        if !session::quiescent(&dir) {
             // A running `cswap run` session owns this slot's live generation.
             return "skip-live-session".into();
         }
@@ -1064,10 +1100,13 @@ impl<'a> Engine<'a> {
         // refresh token in two places.
         if !roster.is_api_key(target) {
             let dir = session::session_dir(&self.app.paths, target, &roster.email(target));
-            if !session::scan_live_sessions(&dir).0.is_empty() {
+            if !session::quiescent(&dir) {
                 self.no_switch("live-session", format!("account {target}"));
                 return Outcome::NoAction;
             }
+        }
+        if STOP.load(Ordering::SeqCst) {
+            return Outcome::NoAction;
         }
         let result = match switch::switch_to(self.app, target, false, false, false) {
             Ok(Some(result)) => result,
@@ -1124,6 +1163,23 @@ impl<'a> Engine<'a> {
         self.sleep_until = None;
         self.blocked_wait_long = false;
         self.idle_hold_slow = false;
+        if !self.dry_run && self.live_lock.is_none() {
+            match FileLock::acquire_timeout(&self.app.paths.root.join(".auto-live.lock"), Duration::ZERO) {
+                Ok(Some(lock)) => {
+                    self.live_lock = Some(lock);
+                    self.standby = false;
+                }
+                Ok(None) => {
+                    self.standby = true;
+                    self.no_switch("standby", "another auto-switch engine is live");
+                    return Outcome::Blocked;
+                }
+                Err(e) => {
+                    self.error(&e.to_string(), true);
+                    return Outcome::Error;
+                }
+            }
+        }
         let outcome = match self.tick_inner() {
             Ok(outcome) => outcome,
             Err(e) => {
@@ -1454,11 +1510,9 @@ impl<'a> Engine<'a> {
         ];
         for target in &ordered {
             if trigger == Trigger::ConsumeFirst || (priority_mode && oauth_c.contains(target)) {
-                let fresh = collected
-                    .entries
-                    .get(target)
-                    .and_then(|e| e.fetched_at)
-                    .is_some_and(|t| decided_now - t <= SERVE_TTL_S);
+                let fresh = collected.entries.get(target).is_some_and(|e| {
+                    e.held(decided_now) || e.fetched_at.is_some_and(|t| decided_now - t <= SERVE_TTL_S)
+                });
                 if !fresh {
                     self.no_switch(
                         "stale-usage",
@@ -1593,12 +1647,52 @@ impl<'a> Engine<'a> {
         delay
     }
 
-    /// Run until stopped. Returns the process exit code.
+    /// Let the first interrupt finish any switch already underway.
+    pub fn once(&mut self) -> Outcome {
+        install_signal_handlers();
+        self.tick()
+    }
+
+    pub fn dashboard(&mut self) -> i32 {
+        self.dashboard = true;
+        self.run_loop()
+    }
+
+    #[cfg(unix)]
+    pub fn set_dashboard_threshold(&mut self, pct: f64) {
+        self.settings.threshold = pct;
+    }
+
+    #[cfg(unix)]
+    pub fn screen_tick(&mut self) -> (String, Duration) {
+        self.last_event = Some(std::cell::RefCell::new(String::new()));
+        let outcome = self.tick();
+        let delay =
+            if self.standby { self.settings.interval_seconds } else { self.next_delay(outcome, timefmt::now_epoch()) };
+        (self.last_event.take().unwrap().into_inner(), Duration::from_secs_f64(delay.max(0.0)))
+    }
+
+    pub fn watch_interval(&self) -> Option<Duration> {
+        (self.limit_watch.is_some() && !self.standby).then_some(LIMIT_WATCH_EVERY)
+    }
+
+    pub fn limit_hit(&mut self) -> bool {
+        let Some(watch) = self.limit_watch.as_mut() else { return false };
+        self.pending_hits.extend(watch.poll(
+            &crate::paths::claude_config_home(),
+            self.attribution_floor,
+            timefmt::now_epoch(),
+        ));
+        !self.pending_hits.is_empty()
+    }
+
     pub fn run_loop(&mut self) -> i32 {
+        #[cfg(unix)]
+        let mut events = crate::terminal::Events::new().ok();
         install_signal_handlers();
         if !self.json {
             let weekly = self.settings.weekly_threshold.map(|w| format!(", weekly {}%", fmt_g(w))).unwrap_or_default();
-            println!(
+            write_event(format_args!(
                 "{}",
                 dimmed(&format!(
                     "Auto-switch running: threshold {}%{weekly}, every {:.0}s{} — Ctrl-C to stop",
@@ -1606,7 +1700,7 @@ impl<'a> Engine<'a> {
                     self.settings.interval_seconds,
                     if self.dry_run { " (dry-run)" } else { "" }
                 ))
-            );
+            ));
             // Unattended switching is what this loop is for, and it is
             // exactly where a session that stops to ask goes unanswered.
             if !self.dry_run {
@@ -1619,9 +1713,19 @@ impl<'a> Engine<'a> {
             if STOP.load(Ordering::SeqCst) {
                 break;
             }
+            if self.dashboard {
+                write_event(format_args!("\x1b[2J\x1b[HAuto-switch · Ctrl-C to stop"));
+            }
             let outcome = self.tick();
+            if self.dashboard {
+                if let Ok(Some(roster)) = self.app.roster() {
+                    for line in crate::display::render_list(self.app, &roster, false, Scope::None) {
+                        write_event(format_args!("{line}"));
+                    }
+                }
+            }
             let now = timefmt::now_epoch();
-            let delay = self.next_delay(outcome, now);
+            let delay = if self.standby { self.settings.interval_seconds } else { self.next_delay(outcome, now) };
             if delay > self.settings.interval_seconds * 1.5 {
                 let mut fields = Object::new();
                 fields.insert("seconds".into(), json!((delay * 10.0).round() / 10.0));
@@ -1629,22 +1733,23 @@ impl<'a> Engine<'a> {
                 self.emit("sleep", fields);
             }
             let deadline = std::time::Instant::now() + Duration::from_secs_f64(delay.max(0.0));
-            let mut next_look = std::time::Instant::now() + LIMIT_WATCH_EVERY;
+            let mut next_look = self.watch_interval().map(|interval| std::time::Instant::now() + interval);
             while std::time::Instant::now() < deadline && !STOP.load(Ordering::SeqCst) {
-                std::thread::sleep(Duration::from_millis(200));
-                if std::time::Instant::now() < next_look {
-                    continue;
+                let wake = next_look.unwrap_or(deadline).min(deadline);
+                #[cfg(unix)]
+                let waited = events.as_mut().is_some_and(|events| events.wait(false, Some(wake)).is_ok());
+                #[cfg(not(unix))]
+                let waited = false;
+                if !waited {
+                    std::thread::sleep(
+                        wake.saturating_duration_since(std::time::Instant::now()).min(Duration::from_secs(1)),
+                    );
                 }
-                next_look = std::time::Instant::now() + LIMIT_WATCH_EVERY;
-                // Between ticks, watch for Claude Code running into a limit:
-                // that is worth an immediate tick rather than a wait.
-                let floor = self.attribution_floor;
-                if let Some(watch) = self.limit_watch.as_mut() {
-                    let hits = watch.poll(&crate::paths::claude_config_home(), floor, timefmt::now_epoch());
-                    if !hits.is_empty() {
-                        self.pending_hits.extend(hits);
+                if next_look.is_some_and(|at| at <= std::time::Instant::now()) && !STOP.load(Ordering::SeqCst) {
+                    if self.limit_hit() {
                         break;
                     }
+                    next_look = self.watch_interval().map(|interval| std::time::Instant::now() + interval);
                 }
             }
         }
@@ -1652,7 +1757,7 @@ impl<'a> Engine<'a> {
             if self.json {
                 eprintln!("\nAuto-switch stopped");
             } else {
-                println!("\nAuto-switch stopped");
+                write_event(format_args!("\nAuto-switch stopped"));
             }
             return 130;
         }

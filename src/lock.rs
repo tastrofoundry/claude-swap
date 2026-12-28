@@ -138,7 +138,15 @@ fn remove_if_still_stale(lock_dir: &Path, staleness: Duration) -> bool {
         Err(_) => return false,
     }
     let removed = match age_of(lock_dir) {
-        Ok(age) if age > staleness => fs::remove_dir(lock_dir).is_ok(),
+        Ok(age) if age > staleness => match fs::remove_dir(lock_dir) {
+            Ok(()) => true,
+            Err(e) if e.kind() == io::ErrorKind::DirectoryNotEmpty => {
+                let Ok(suffix) = getrandom::u64() else { return false };
+                let aside = lock_dir.with_file_name(format!("{name}.stale-{suffix:x}"));
+                age_of(lock_dir).is_ok_and(|age| age > staleness) && fs::rename(lock_dir, aside).is_ok()
+            }
+            Err(_) => false,
+        },
         _ => false,
     };
     let _ = fs::remove_dir(&takeover);
@@ -156,6 +164,10 @@ fn jitter() -> Duration {
 /// directory is removed.
 pub struct DirLock {
     dir: PathBuf,
+    #[cfg(unix)]
+    handle: Arc<File>,
+    #[cfg(not(unix))]
+    created: SystemTime,
     stop: Arc<AtomicBool>,
     toucher: Option<JoinHandle<()>>,
 }
@@ -193,9 +205,18 @@ impl DirLock {
             }
         }
 
+        // Keep the original inode open so even a deleted lock cannot be
+        // confused with a new holder at the same path.
+        #[cfg(unix)]
+        let handle = Arc::new(File::open(lock_dir)?);
+        #[cfg(not(unix))]
+        let created = fs::metadata(lock_dir)?.created()?;
         let stop = Arc::new(AtomicBool::new(false));
         let toucher = {
             let stop = Arc::clone(&stop);
+            #[cfg(unix)]
+            let handle = handle.clone();
+            #[cfg(not(unix))]
             let dir = lock_dir.to_path_buf();
             thread::spawn(move || {
                 let mut slept = Duration::ZERO;
@@ -205,7 +226,11 @@ impl DirLock {
                     slept += tick;
                     if slept >= TOUCH_INTERVAL {
                         slept = Duration::ZERO;
-                        match File::open(&dir).and_then(|f| f.set_modified(SystemTime::now())) {
+                        #[cfg(unix)]
+                        let result = handle.set_modified(SystemTime::now());
+                        #[cfg(not(unix))]
+                        let result = File::open(&dir).and_then(|f| f.set_modified(SystemTime::now()));
+                        match result {
                             Ok(()) => {}
                             Err(e) if e.kind() == io::ErrorKind::NotFound => return,
                             Err(_) => {}
@@ -214,7 +239,15 @@ impl DirLock {
                 }
             })
         };
-        Ok(DirLock { dir: lock_dir.to_path_buf(), stop, toucher: Some(toucher) })
+        Ok(DirLock {
+            #[cfg(unix)]
+            handle,
+            #[cfg(not(unix))]
+            created,
+            dir: lock_dir.to_path_buf(),
+            stop,
+            toucher: Some(toucher),
+        })
     }
 }
 
@@ -224,7 +257,17 @@ impl Drop for DirLock {
         if let Some(handle) = self.toucher.take() {
             let _ = handle.join();
         }
-        let _ = fs::remove_dir(&self.dir);
+        let Ok(current) = fs::symlink_metadata(&self.dir) else { return };
+        #[cfg(unix)]
+        let ours = {
+            use std::os::unix::fs::MetadataExt;
+            self.handle.metadata().is_ok_and(|m| m.dev() == current.dev() && m.ino() == current.ino())
+        };
+        #[cfg(not(unix))]
+        let ours = current.created().ok() == Some(self.created);
+        if ours {
+            let _ = fs::remove_dir(&self.dir);
+        }
     }
 }
 
@@ -274,10 +317,22 @@ mod tests {
     }
 
     #[test]
+    fn replacement_directory_survives_original_guards_drop() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("x.lock");
+        let held = DirLock::acquire(&p, Duration::from_secs(1), CONFIG_STALENESS).unwrap();
+        fs::rename(&p, dir.path().join("old")).unwrap();
+        fs::create_dir(&p).unwrap();
+        drop(held);
+        assert!(p.exists());
+    }
+
+    #[test]
     fn stale_dir_lock_is_taken_over() {
         let dir = tempfile::tempdir().unwrap();
         let p = dir.path().join("x.lock");
         fs::create_dir(&p).unwrap();
+        fs::write(p.join("preserved"), b"data").unwrap();
         let old = SystemTime::now() - Duration::from_secs(120);
         File::open(&p).unwrap().set_modified(old).unwrap();
         let held = DirLock::acquire(&p, Duration::from_secs(2), Duration::from_secs(60)).unwrap();

@@ -27,7 +27,6 @@ fn classic(sb: &Sandbox) {
 #[test]
 fn auto_stays_below_the_threshold() {
     let Fleet { sb, .. } = two_accounts("linux");
-    classic(&sb);
     let out = sb.run(&["auto", "--once", "--json"]);
     assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
     let ev = events(&stdout(&out));
@@ -194,11 +193,13 @@ fn auto_human_output_reads_as_a_log() {
     );
 }
 
-// -- defaults: run to the limit, then the soonest reset --------------------------------
+// -- opt in to the soonest reset --------------------------------
 
 #[test]
-fn by_default_an_account_is_used_to_its_limit_then_the_soonest_weekly_reset_is_next() {
+fn weekly_first_can_be_configured_to_use_an_account_to_its_limit() {
     let (sb, accounts) = three_weekly_accounts();
+    sb.ok(&["config", "set", "autoswitch.strategy", "weekly-first"]);
+    sb.ok(&["config", "set", "autoswitch.threshold", "99.9"]);
     // Account 1 has the most quota left but resets last; account 2 has
     // less left but its week ends tomorrow, so its quota is the one that
     // would otherwise go to waste.
@@ -233,9 +234,9 @@ fn a_spent_model_limit_switches_even_when_the_week_has_room() {
     sb.server.set_weekly("at-2", 20.0, 86400, Some(100.0));
     sb.server.set_weekly("at-1", 30.0, 5 * 86400, Some(40.0));
     // With model limits switched off there is nothing to leave for.
-    let out = sb.run(&["auto", "--once", "--json", "--dry-run", "--model", "none"]);
+    let out = sb.run(&["auto", "--once", "--json", "--dry-run"]);
     assert_eq!(out.status.code(), Some(2), "{}", stdout(&out));
-    // By default a spent model limit is a limit.
+    sb.ok(&["config", "set", "autoswitch.model", "all"]);
     let out = sb.run(&["auto", "--once", "--json"]);
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     let ev = events(&stdout(&out));
@@ -250,6 +251,9 @@ fn a_spent_model_limit_switches_even_when_the_week_has_room() {
 #[test]
 fn a_limit_reported_by_claude_code_switches_at_once_without_waiting_for_a_usage_read() {
     let (sb, accounts) = three_weekly_accounts();
+    sb.ok(&["config", "set", "autoswitch.limitWatch", "on"]);
+    sb.ok(&["config", "set", "autoswitch.threshold", "99.9"]);
+    sb.ok(&["config", "set", "autoswitch.strategy", "weekly-first"]);
     // The usage endpoint still says there is room (its figures lag, and it
     // can only be asked a few dozen times an hour)...
     sb.server.set_weekly("at-3", 99.0, 3 * 86400, None);
@@ -289,6 +293,7 @@ fn a_limit_reported_by_claude_code_switches_at_once_without_waiting_for_a_usage_
 fn a_limit_logged_just_after_a_switch_is_not_blamed_on_the_new_account() {
     let (sb, _) = three_weekly_accounts();
     sb.server.set_weekly("at-3", 50.0, 3 * 86400, None);
+    sb.ok(&["config", "set", "autoswitch.limitWatch", "on"]);
     // The roster changed seconds ago (the accounts were just added): a
     // refusal logged now may still belong to the previous login.
     sb.claude_session("sess-1", "/work/proj", "busy");
@@ -317,6 +322,7 @@ fn the_limit_watch_can_be_switched_off() {
 /// A stand-in `claude`: answers `auth status`, performs a scripted
 /// `auth login`, and otherwise reports how it was launched.
 fn install_fake_claude(sb: &Sandbox) -> PathBuf {
+    sb.server.set_refresh("rt-a1", "at-a1", "rt-a1");
     let bin = sb.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = r#"#!/bin/sh
@@ -499,6 +505,8 @@ fn relogin_replaces_a_dead_stored_login() {
 #[test]
 fn a_reported_limit_shows_in_the_listing_and_steers_manual_switching() {
     let (sb, _) = three_weekly_accounts();
+    sb.ok(&["config", "set", "autoswitch.limitWatch", "on"]);
+    sb.ok(&["config", "set", "autoswitch.strategy", "weekly-first"]);
     sb.server.set_weekly("at-3", 99.0, 3 * 86400, None);
     sb.server.set_weekly("at-2", 40.0, 86400, None);
     sb.server.set_weekly("at-1", 10.0, 5 * 86400, None);
@@ -521,5 +529,67 @@ fn a_reported_limit_shows_in_the_listing_and_steers_manual_switching() {
     // And `next-available` rotation skips it: 2 -> 3 is refused, so 1.
     let result = sb.json(&["switch", "--strategy", "next-available", "--json"]);
     assert_eq!(result["to"]["number"], 1, "{result}");
-    assert!(result["warnings"][0].as_str().unwrap().contains("Skipped Account-3 (at 7d limit)"), "{result}");
+    assert!(result["warnings"][0].as_str().unwrap().contains("Skipped Account-3 (at 5h/7d limit)"), "{result}");
+}
+
+#[test]
+fn auto_respects_another_live_engine() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    let lock = std::fs::File::create(sb.data().join(".auto-live.lock")).unwrap();
+    lock.try_lock().unwrap();
+    let out = sb.run(&["auto", "--json", "--once"]);
+    assert_eq!(out.status.code(), Some(3));
+    assert_eq!(event(&events(&stdout(&out)), "no-switch")["reason"], "standby");
+    drop(lock);
+    assert_eq!(sb.run(&["auto", "--once"]).status.code(), Some(2));
+}
+
+#[cfg(unix)]
+#[test]
+fn api_key_session_keeps_the_default_login_and_has_no_seed() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    let bin = install_fake_claude(&sb);
+    let key = "sk-ant-api03-test-0123456789abcdefghij";
+    sb.ok(&["add-token", key, "--email", "ci@example.com"]);
+    let out = with_fake_claude(&sb, &bin, &["run", "3", "--require-session", "--", "--resume"])
+        .env("ANTHROPIC_BASE_URL", "https://example.invalid")
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains(&format!("key={key} args=--resume")));
+    let dir = sb.data().join("sessions/3-ci_example.com");
+    assert!(!dir.join(".credentials.json").exists());
+    let doc = std::fs::read_to_string(dir.join(".claude.json")).unwrap();
+    assert!(!doc.contains(key));
+    assert!(doc.contains("0123456789abcdefghij"));
+    assert!(sb.live_credentials().contains("rt-b1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_session_login_is_not_seeded_or_rotated_to() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    let bin = install_fake_claude(&sb);
+    sb.server.set_refresh_dead("rt-a1");
+    let out = with_fake_claude(&sb, &bin, &["run", "1"]).output().unwrap();
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("cswap login 1"));
+    assert!(!sb.data().join("sessions/1-alice_example.com/.credentials.json").exists());
+    sb.run(&["switch"]);
+    assert!(sb.live_credentials().contains("rt-b1"));
+}
+
+#[cfg(unix)]
+#[test]
+fn unreadable_session_record_blocks_reseeding() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    let bin = install_fake_claude(&sb);
+    let dir = sb.data().join("sessions/1-alice_example.com");
+    std::fs::create_dir_all(dir.join("sessions")).unwrap();
+    std::fs::write(dir.join("sessions/12.json"), "{").unwrap();
+    std::fs::write(dir.join(".credentials.json"), "previous").unwrap();
+    let out = with_fake_claude(&sb, &bin, &["run", "1"]).output().unwrap();
+    assert!(!out.status.success());
+    assert_eq!(std::fs::read_to_string(dir.join(".credentials.json")).unwrap(), "previous");
+    assert_eq!(sb.server.count("POST token"), 0);
 }

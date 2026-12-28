@@ -129,7 +129,7 @@ fn target_has_meaningful_data(target: &Path) -> bool {
     };
     entries.flatten().any(|e| {
         let name = e.file_name().to_string_lossy().into_owned();
-        !(name == "cache" || name.starts_with("claude-swap.log"))
+        !(name == "cache" || name == ".lock" || name.starts_with("claude-swap.log"))
     })
 }
 
@@ -158,12 +158,20 @@ pub fn migrate_legacy_backup_dir(target: &Path) -> Result<bool> {
         let _ = fs::remove_file(&flag);
         return Ok(false);
     }
+    let source = match fs::canonicalize(&legacy) {
+        Ok(path) => path,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound && !legacy.exists() => return Ok(false),
+        Err(e) => return Err(e.into()),
+    };
+    if target.ancestors().filter_map(|p| fs::canonicalize(p).ok()).any(|p| p.starts_with(&source)) {
+        return Err(Error::Migration("XDG_DATA_HOME must be outside the legacy backup directory".into()));
+    }
+    let _lock = crate::lock::FileLock::acquire(&flag.with_extension("lock"))?;
+    if !legacy.exists() || fs::canonicalize(target).ok().as_ref() == Some(&source) {
+        return Ok(false);
+    }
     let run = || -> std::io::Result<Option<String>> {
-        if flag.exists() {
-            if target.exists() {
-                fs::remove_dir_all(target)?;
-            }
-        } else if target.exists() {
+        if !flag.exists() && target.exists() {
             if target_has_meaningful_data(target) {
                 return Ok(Some(format!(
                     "Both legacy ({}) and new ({}) backup paths exist. Refusing to merge or \
@@ -178,9 +186,18 @@ pub fn migrate_legacy_backup_dir(target: &Path) -> Result<bool> {
             fs::create_dir_all(parent)?;
         }
         fs::write(&flag, b"")?;
-        if fs::rename(&legacy, target).is_err() {
+        #[cfg(unix)]
+        if legacy.is_symlink() {
+            std::os::unix::fs::symlink(&source, target)?;
+            fs::remove_file(&legacy)?;
+            fs::remove_file(&flag)?;
+            return Ok(None);
+        }
+        if target.exists() || fs::rename(&legacy, target).is_err() {
             // Different filesystem: copy, then remove the source.
-            copy_tree(&legacy, target)?;
+            // A previous cross-device copy may have reached the source
+            // deletion step. Preserve every file now only in the target.
+            resume_copy(&legacy, target)?;
             fs::remove_dir_all(&legacy)?;
         }
         fs::remove_file(&flag)?;
@@ -193,6 +210,32 @@ pub fn migrate_legacy_backup_dir(target: &Path) -> Result<bool> {
             Err(Error::Migration(format!("Migration of {} → {} failed: {e}", legacy.display(), target.display())))
         }
     }
+}
+
+fn resume_copy(from: &Path, to: &Path) -> std::io::Result<()> {
+    if to.is_symlink() {
+        return Err(std::io::Error::other("linked migration destination"));
+    }
+    crate::fsutil::create_private_dir(to)?;
+    for entry in fs::read_dir(from)? {
+        let entry = entry?;
+        let dest = to.join(entry.file_name());
+        let ty = entry.file_type()?;
+        if ty.is_dir() {
+            resume_copy(&entry.path(), &dest)?;
+        } else {
+            if fs::symlink_metadata(&dest).is_ok() {
+                fs::remove_file(&dest)?;
+            }
+            #[cfg(unix)]
+            if ty.is_symlink() {
+                std::os::unix::fs::symlink(fs::read_link(entry.path())?, dest)?;
+                continue;
+            }
+            fs::copy(entry.path(), dest)?;
+        }
+    }
+    Ok(())
 }
 
 pub fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {

@@ -70,7 +70,7 @@ pub fn poll_inputs(app: &App, roster: &Roster) -> PollInputs {
         weekly: auto.weekly_threshold,
         models: auto.models(),
         near_limit_interval: auto.near_limit_interval_seconds,
-        busy: claude_is_busy(),
+        busy: auto.near_limit_interval_seconds > 0.0 && claude_is_busy(),
     }
 }
 
@@ -400,18 +400,25 @@ pub fn collect_accounts(
     // login has been read, so every slot's backup is read here; the active
     // one's is then simply not used (and, served from the read cache, is
     // what the attribution below consults when the login carries no ids).
-    let (active, backups): (Option<ActiveCredentials>, HashMap<String, (String, bool)>) = thread::scope(|scope| {
-        let live = read_live.then(|| scope.spawn(|| app.store.read_active()));
-        let handles: Vec<_> = numbers
-            .iter()
-            .map(|n| {
-                let email = roster.email(n);
-                (n.clone(), scope.spawn(move || app.store.read_backup_cached(n, &email)))
-            })
-            .collect();
-        let backups = handles.into_iter().map(|(n, h)| (n, h.join().unwrap_or_default())).collect();
-        (live.and_then(|h| h.join().ok()), backups)
-    });
+    let (active, backups): (Option<ActiveCredentials>, HashMap<String, (String, bool)>) = if !app.platform.is_macos() {
+        // A local file read costs less than creating a worker per account.
+        let active = read_live.then(|| app.store.read_active());
+        let backups = numbers.iter().map(|n| (n.clone(), app.store.read_backup_cached(n, &roster.email(n)))).collect();
+        (active, backups)
+    } else {
+        thread::scope(|scope| {
+            let live = read_live.then(|| scope.spawn(|| app.store.read_active()));
+            let handles: Vec<_> = numbers
+                .iter()
+                .map(|n| {
+                    let email = roster.email(n);
+                    (n.clone(), scope.spawn(move || app.store.read_backup_cached(n, &email)))
+                })
+                .collect();
+            let backups = handles.into_iter().map(|(n, h)| (n, h.join().unwrap_or_default())).collect();
+            (live.and_then(|h| h.join().ok()), backups)
+        })
+    };
     // The active slot is the one whose login the live store holds, and its
     // credentials are that same read of the live store.
     let active = known_active.or(active);
@@ -438,7 +445,11 @@ pub fn collect_accounts(
         } else {
             backups.get(num).cloned().unwrap_or_default()
         };
-        if creds::extract_access_token(&credentials).is_none() {
+        if creds::login_account_ids(&credentials)
+            .is_some_and(|(id, org)| roster.login_ids_fit(num, &id, &org) == Some(false))
+        {
+            sentinels.insert(num.clone(), SENTINEL_FOREIGN.into());
+        } else if creds::extract_access_token(&credentials).is_none() {
             let sentinel = if creds::looks_like_api_key(&credentials) {
                 SENTINEL_API_KEY
             } else if unreadable {
@@ -517,6 +528,7 @@ pub fn collect_accounts(
         if !sentinels.contains_key(num)
             && !claims.contains_key(num)
             && !entry.held(now)
+            && entry.last_error.as_deref() != Some(crate::usage_store::NO_PLAN)
             && stored.get(num).is_some_and(|c| creds::is_access_token_expired(c))
         {
             sentinels.insert(num.clone(), SENTINEL_TOKEN_EXPIRED.into());

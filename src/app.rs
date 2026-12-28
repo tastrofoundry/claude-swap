@@ -376,19 +376,35 @@ impl App {
 
     /// Whether a slot has both stored credentials and a config backup.
     pub fn account_is_switchable(&self, roster: &Roster, num: &str) -> bool {
+        let ids = Identities::from([(num.to_owned(), (roster.email(num), roster.org_uuid(num)))]);
+        let entries = self.usage.entries(&ids, &[], crate::timefmt::now_epoch());
+        self.eligible(roster, num, entries.get(num))
+    }
+
+    fn eligible(&self, roster: &Roster, num: &str, entry: Option<&crate::usage_store::UsageEntry>) -> bool {
         let Some(_) = roster.account(num) else { return false };
         let email = roster.email(num);
         // Eligibility only; every activation path re-reads the backup fresh.
-        !self.store.read_backup_cached(num, &email).0.is_empty() && self.paths.config_backup(num, &email).exists()
+        let (stored, unreadable) = self.store.read_backup_cached(num, &email);
+        if unreadable || stored.is_empty() || !self.paths.config_backup(num, &email).is_file() {
+            return false;
+        }
+        if creds::login_account_ids(&stored)
+            .is_some_and(|(id, org)| roster.login_ids_fit(num, &id, &org) == Some(false))
+        {
+            return false;
+        }
+        !entry.is_some_and(|entry| entry.token_dead(creds::credential_fingerprint(&stored).as_deref()))
     }
 
     /// Slots in rotation order that can be switched to and are not disabled.
     pub fn switchable_numbers(&self, roster: &Roster) -> Vec<String> {
+        let entries = self.usage.entries(&self.identities(roster), &[], crate::timefmt::now_epoch());
         roster
             .sequence()
             .into_iter()
             .map(|n| n.to_string())
-            .filter(|n| !roster.disabled(n) && self.account_is_switchable(roster, n))
+            .filter(|n| !roster.disabled(n) && self.eligible(roster, n, entries.get(n)))
             .collect()
     }
 
@@ -434,8 +450,7 @@ impl App {
             session::clear_session_stale(&dir);
             return Ok(());
         }
-        let (live, _) = session::scan_live_sessions(&dir);
-        if !live.is_empty() {
+        if !session::quiescent(&dir) {
             if !session::mark_session_stale(&dir) {
                 log::error(format!(
                     "Account {num}'s backup credentials changed but its live session profile could \

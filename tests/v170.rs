@@ -399,6 +399,11 @@ fn a_swap_stops_when_the_set_aside_logins_cannot_be_read() {
 
 #[cfg(unix)]
 fn install_fake_claude(sb: &Sandbox) -> PathBuf {
+    // Keep this generation valid for an hour, so later two-hour renewals are newer.
+    sb.server.state.lock().unwrap().refresh.insert(
+        "rt-a1".into(),
+        (200, json!({"access_token":"at-a1","refresh_token":"rt-a1","expires_in":3600}).to_string()),
+    );
     let bin = sb.path().join("bin");
     std::fs::create_dir_all(&bin).unwrap();
     let script = r#"#!/bin/sh

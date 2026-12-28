@@ -483,7 +483,7 @@ fn write_live_config(target_config: &Object, emit: bool, warnings: &mut Vec<Stri
     }
 }
 
-fn read_target(app: &App, num: &str, email: &str) -> Result<(String, Object)> {
+fn read_target(app: &App, roster: &Roster, num: &str, email: &str) -> Result<(String, Object)> {
     let (credentials, unreadable) = app.store.read_backup_ex(num, email);
     if credentials.is_empty() {
         return Err(Error::Switch(if unreadable {
@@ -494,6 +494,11 @@ fn read_target(app: &App, num: &str, email: &str) -> Result<(String, Object)> {
         } else {
             format!("Account-{num} has no stored credentials. Re-add with: cswap login {num}")
         }));
+    }
+    if creds::login_account_ids(&credentials)
+        .is_some_and(|(id, org)| roster.login_ids_fit(num, &id, &org) == Some(false))
+    {
+        return Err(Error::Switch(format!("Account-{num} holds another account's login. Run cswap login {num}.")));
     }
     let config_text = app.read_config_backup(num, email);
     if config_text.is_empty() {
@@ -553,7 +558,7 @@ fn activate_stored_login(
     mut warnings: Vec<String>,
 ) -> Result<SwitchOp> {
     let target_email = roster.email(target);
-    let (target_creds, target_config) = read_target(app, target, &target_email)?;
+    let (target_creds, target_config) = read_target(app, roster, target, &target_email)?;
     let config_path = paths::global_config_path();
     let rollback_creds = app
         .store
@@ -638,6 +643,7 @@ pub fn perform_switch(
     emit: bool,
     force: bool,
     provenance: Option<Provenance>,
+    expected: Option<(&str, &str, &str)>,
 ) -> Result<SwitchOp> {
     app.refuse_session_shell()?;
     let mut warnings: Vec<String> = Vec::new();
@@ -658,6 +664,10 @@ pub fn perform_switch(
     }
     let pre_email = pre.email(target);
     let pre_org = pre.org_uuid(target);
+    let pre_uuid = pre.uuid(target);
+    if expected.is_some_and(|id| id != (&pre_email, &pre_org, &pre_uuid)) {
+        return Err(Error::Switch("The selected account changed. Refresh and try again.".into()));
+    }
     let dir = session::session_dir(&app.paths, target, &pre_email);
     let (sessions, unreadable) = session::scan_live_sessions(&dir);
     let pids: Vec<String> = sessions.iter().map(|s| s.pid.to_string()).collect();
@@ -716,6 +726,9 @@ pub fn perform_switch(
             return Err(Error::AccountNotFound(format!("Account-{target} does not exist")));
         }
         let target_email = roster.email(target);
+        if target_email != pre_email || roster.org_uuid(target) != pre_org || roster.uuid(target) != pre_uuid {
+            return Err(Error::Switch("The selected account changed. Refresh and try again.".into()));
+        }
         let live_identity = app.live_identity();
         let current = live_identity.as_ref().and_then(|id| roster.find_slot(&id.email, &id.org_uuid));
         let mut from = live_identity
@@ -850,7 +863,14 @@ pub fn perform_switch(
                     // Unresolved fails open with the exact backup: most such
                     // divergences are the account's own rotation, and the
                     // retained `.prev` generation cushions a wrong call.
-                    app.write_account_credentials(&current, &identity.email, &original)?;
+                    let saved = app.store.read_backup(&current, &identity.email);
+                    let newer = creds::has_oauth_token_pair(&saved)
+                        && creds::access_token_expires_at_ms(&saved)
+                            .zip(creds::access_token_expires_at_ms(&original))
+                            .is_some_and(|(a, b)| a > b);
+                    if !newer {
+                        app.write_account_credentials(&current, &identity.email, &original)?;
+                    }
                     app.write_config_backup(&current, &identity.email, &original_config)?;
                     if kind == Outgoing::OwnRotated && roster.uuid(&current).is_empty() {
                         if let (Some(resolved), Some(rec)) = (&provenance.resolved, roster.account_mut(&current)) {
@@ -862,7 +882,7 @@ pub fn perform_switch(
             }
 
             // Step 2: the target's stored login.
-            let (target_creds, target_config) = read_target(app, target, &target_email)?;
+            let (target_creds, target_config) = read_target(app, &roster, target, &target_email)?;
 
             // Step 3: activate it, keeping the machine's shared OAuth state.
             app.store.write_active(&creds::prepare_for_activation(&target_creds, Some(&original)))?;
@@ -1138,7 +1158,7 @@ pub fn switch(
                 }
             };
         }
-        return finish(perform_switch(app, &target, !json, false, None)?, warnings);
+        return finish(perform_switch(app, &target, !json, false, None, None)?, warnings);
     };
 
     let Some(label_slot) = roster.find_slot(&identity.email, &identity.org_uuid) else {
@@ -1192,7 +1212,7 @@ pub fn switch(
         warn_inert_models(&view, models, json, &mut warnings);
         let (target, note) = select_best(app, &roster, Some(&current), models, &view);
         if let Some(target) = target {
-            return finish(perform_switch(app, &target, !json, false, None)?, warnings);
+            return finish(perform_switch(app, &target, !json, false, None, None)?, warnings);
         }
         let (reason, message, rotate_hint, emphasis) = match note {
             "current-unavailable" => (
@@ -1326,7 +1346,7 @@ pub fn switch(
             }
         }
     }
-    finish(perform_switch(app, &next, !json, false, provenance)?, warnings)
+    finish(perform_switch(app, &next, !json, false, provenance, None)?, warnings)
 }
 
 /// `cswap switch <NUM|EMAIL|ALIAS> [--force]`: switch to a specific account.
@@ -1337,6 +1357,17 @@ pub fn switch_to(
     emit: bool,
     interactive: bool,
     force: bool,
+) -> Result<Option<SwitchResult>> {
+    switch_checked(app, identifier, emit, interactive, force, None)
+}
+
+pub fn switch_checked(
+    app: &App,
+    identifier: &str,
+    emit: bool,
+    interactive: bool,
+    force: bool,
+    expected: Option<(&str, &str, &str)>,
 ) -> Result<Option<SwitchResult>> {
     let roster = app.roster_migrated()?.ok_or_else(|| Error::Config("No accounts are managed yet".into()))?;
     let target = if interactive {
@@ -1352,6 +1383,9 @@ pub fn switch_to(
         roster.resolve_existing(identifier)?
     };
     let email = roster.email(&target);
+    if expected.is_some_and(|(e, o, u)| e != email || o != roster.org_uuid(&target) || u != roster.uuid(&target)) {
+        return Err(Error::Switch("The selected account changed. Refresh and try again.".into()));
+    }
     let mut provenance = None;
     if !force {
         // A self-switch would back the live credentials up into the target
@@ -1391,7 +1425,9 @@ pub fn switch_to(
             }
         }
     }
-    let op = perform_switch(app, &target, emit, force, provenance)?;
+    let org = roster.org_uuid(&target);
+    let uuid = roster.uuid(&target);
+    let op = perform_switch(app, &target, emit, force, provenance, Some((&email, &org, &uuid)))?;
     let mut result = SwitchResult::from_op(op, "direct", Vec::new());
     if force && !result.switched {
         // A forced self-activation really rewrote the live credentials.

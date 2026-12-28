@@ -373,7 +373,7 @@ fn terminal_columns() -> usize {
 /// The terminal cells a string takes. No width tables are linked in, so this
 /// is a short, cautious test: East Asian wide and fullwidth forms and emoji
 /// count two, combining marks none, everything else one.
-fn cell_width(text: &str) -> usize {
+pub(crate) fn cell_width(text: &str) -> usize {
     text.chars()
         .map(|c| match u32::from(c) {
             0x0300..=0x036F | 0x200B..=0x200F | 0xFE00..=0xFE0F => 0,
@@ -590,6 +590,111 @@ fn bar_cells(pct: Option<f64>, width: usize, stale: bool, threshold: Option<f64>
     text
 }
 
+#[cfg(unix)]
+pub(crate) mod tui {
+    use super::*;
+    use std::sync::OnceLock;
+
+    #[derive(Clone, Copy)]
+    pub enum Tone {
+        Plain,
+        Body,
+        Number,
+        Alias,
+        Muted,
+        Subtle,
+        Rule,
+        Warn,
+        Critical,
+        Percentage(f64, bool),
+        Focus,
+        Footer,
+        Live,
+        Preview,
+    }
+
+    fn tools() -> (Ink, Palette) {
+        static DEPTH: OnceLock<Depth> = OnceLock::new();
+        let depth = *DEPTH.get_or_init(terminal_depth);
+        let palette = match depth {
+            Depth::Standard => BASIC,
+            _ if style::light() => LIGHT,
+            _ => DARK,
+        };
+        (Ink { colors: style::color_enabled(), depth }, palette)
+    }
+
+    fn code(tone: Tone) -> String {
+        let (ink, p) = tools();
+        if !ink.colors || ink.depth == Depth::None {
+            return String::new();
+        }
+        let rgb = |dark, light, basic| {
+            if ink.depth == Depth::Standard {
+                Color::Basic(basic)
+            } else if style::light() {
+                hex(light)
+            } else {
+                hex(dark)
+            }
+        };
+        let body = rgb(0xe8e4de, 0x2b2723, 39);
+        let panel = rgb(0x262626, 0xe2dbcf, 30);
+        let s = match tone {
+            Tone::Plain => Style::fg(body),
+            Tone::Body => {
+                Style::fg(body).on(if ink.depth == Depth::Standard { Color::Basic(39) } else { p.background })
+            }
+            Tone::Number => Style::fg(body).bolded(),
+            Tone::Alias => Style::fg(p.accent).bolded(),
+            Tone::Muted => Style::fg(p.muted),
+            Tone::Subtle => Style::fg(p.muted).bolded(),
+            Tone::Rule => Style::fg(p.track),
+            Tone::Warn => Style::fg(p.warn),
+            Tone::Critical => Style::fg(p.crit).bolded(),
+            Tone::Percentage(pct, stale) => {
+                let s = Style::fg(p.severity(Some(pct)));
+                if stale {
+                    s.dimmed()
+                } else {
+                    s
+                }
+            }
+            Tone::Focus => Style::fg(body).on(rgb(0x1e1e1e, 0xefeae1, 30)),
+            Tone::Footer => Style::fg(body).on(panel),
+            Tone::Live => Style::fg(p.background).on(p.accent).bolded(),
+            Tone::Preview => Style::fg(p.warn).on(panel).bolded(),
+        };
+        format!("\x1b[{}m", ink.codes(s))
+    }
+
+    pub fn paint(tone: Tone, text: &str) -> String {
+        if text.is_empty() || !style::color_enabled() {
+            return text.into();
+        }
+        let start = code(tone);
+        if start.is_empty() {
+            return text.into();
+        }
+        // Nested spans restore the selected row or footer's background.
+        let body =
+            if text.contains("\x1b[0m") { text.replace("\x1b[0m", &format!("\x1b[0m{start}")) } else { text.into() };
+        format!("{start}{body}\x1b[0m")
+    }
+
+    pub fn meter(pct: Option<f64>, width: usize, stale: bool, threshold: f64, verbose: bool) -> String {
+        let (ink, p) = tools();
+        let mut spans = bar_cells(pct, width, stale, Some(threshold), &p);
+        let label = pct.map_or_else(
+            || if verbose { " usage unknown".to_string() } else { "   ?".to_string() },
+            |p| format!("{:3.0}%", p.clamp(0., 100.)),
+        );
+        let color = Style::fg(p.severity(pct));
+        spans.push(format!(" {label}"), if stale { color.dimmed() } else { color });
+        ink.encode(&spans)
+    }
+}
+
 /// Prefix each line with `├`, and the last with `└`.
 fn tree(lines: Vec<Text>) -> Vec<Text> {
     let last = lines.len().saturating_sub(1);
@@ -771,6 +876,7 @@ fn plan_style(plan: &Object, pal: &Palette) -> Style {
 /// columns before each row's tree glyph, the auto-switch lines, and the
 /// widest label and widest tail of all the rows, so that every account's
 /// bars start in one column and have one width.
+#[derive(Clone)]
 pub struct Layout {
     palette: Palette,
     ink: Ink,
@@ -790,8 +896,6 @@ pub fn layout(app: &App, indent: usize, blocks: &[Block], now: f64) -> Option<La
     if !stdout_is_terminal() {
         return None;
     }
-    // The global lines, as claude-swap draws them: an account's own
-    // `cswap threshold` does not move its ticks.
     let auto = AutoSettings::from(&app.settings);
     let depth = terminal_depth();
     let palette = match depth {
@@ -847,6 +951,10 @@ impl Layout {
             Some(weekly) if label != SPEND_LABEL && label != FIVE_HOUR_LABEL => weekly,
             _ => self.threshold,
         }
+    }
+
+    pub fn for_account(&self, threshold: Option<f64>) -> Self {
+        Self { threshold: threshold.unwrap_or(self.threshold), ..self.clone() }
     }
 
     fn label_cell(&self, label: &str) -> Text {
@@ -1649,6 +1757,9 @@ mod tests {
         assert!(lines[2].starts_with("├ 7d:    ━━━━━━━━━─────┃  62%   resets "), "{}", lines[2]);
         assert!(lines.iter().all(|line| l.indent + cell_width(line) <= l.columns));
         assert_eq!(l.switch_line("probe"), 95.0);
+        let own = l.for_account(Some(60.0));
+        assert_eq!(own.switch_line(FIVE_HOUR_LABEL), 60.0);
+        assert_eq!(own.switch_line("7d"), 95.0);
         assert_eq!(Layout { weekly: None, ..l }.switch_line("7d"), 80.0);
     }
 

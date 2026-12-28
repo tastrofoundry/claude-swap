@@ -88,16 +88,21 @@ pub fn normalize_path(path: &Path) -> PathBuf {
 /// longest wins.
 fn resolve(mappings: &Object, dir: &Path) -> Option<(String, String, String)> {
     let dir = normalize_path(dir);
-    mappings.iter().filter(|(key, _)| dir.starts_with(Path::new(key))).max_by_key(|(key, _)| key.len()).and_then(
-        |(key, value)| {
+    mappings
+        .iter()
+        .filter(|(key, _)| {
+            dir.starts_with(Path::new(key))
+                || dir.ancestors().any(|ancestor| crate::fsutil::same_directory(ancestor, Path::new(key)))
+        })
+        .max_by_key(|(key, _)| key.len())
+        .and_then(|(key, value)| {
             let entry = value.as_object()?;
             Some((
                 key.clone(),
                 jsonio::get_str(entry, "email").to_string(),
                 jsonio::get_str(entry, "organizationUuid").to_string(),
             ))
-        },
-    )
+        })
 }
 
 /// `(slot, email, org)` for a directory: `(None, None, "")` when nothing

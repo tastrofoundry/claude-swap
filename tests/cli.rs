@@ -314,11 +314,12 @@ fn switch_strategies_follow_usage() {
 #[test]
 fn next_available_skips_exhausted_accounts() {
     let Fleet { sb, .. } = two_accounts("linux");
+    sb.ok(&["config", "set", "autoswitch.model", "all"]);
     sb.server.set_usage("at-a1", 100.0, 40.0);
     let result = sb.json(&["switch", "--strategy", "next-available", "--json"]);
     assert_eq!(result["switched"], false);
     assert_eq!(result["reason"], "candidates-exhausted");
-    // Per-model limits count by default, so the skip names what binds.
+    // With model limits enabled, the skip names what binds.
     assert!(result["warnings"][0].as_str().unwrap().contains("Skipped Account-1 (at 5h limit)"), "{result}");
     assert_eq!(result["models"], json!(["all"]));
     assert_eq!(result["modelSource"], "autoswitch.model");
@@ -587,18 +588,18 @@ fn export_to_stdout_is_only_the_document() {
 #[test]
 fn config_reads_and_writes_settings() {
     let sb = Sandbox::new("linux");
-    assert_eq!(sb.ok(&["config", "get", "autoswitch.threshold"]).trim(), "99.9");
-    assert_eq!(sb.ok(&["config", "get", "autoswitch.strategy"]).trim(), "weekly-first");
-    assert_eq!(sb.ok(&["config", "get", "autoswitch.model"]).trim(), "all");
+    assert_eq!(sb.ok(&["config", "get", "autoswitch.threshold"]).trim(), "90");
+    assert_eq!(sb.ok(&["config", "get", "autoswitch.strategy"]).trim(), "best");
+    assert_eq!(sb.ok(&["config", "get", "autoswitch.model"]).trim(), "(none)");
     assert_eq!(sb.ok(&["config", "set", "autoswitch.threshold", "80"]).trim(), "autoswitch.threshold = 80");
     assert_eq!(sb.json(&["config", "--json", "get", "autoswitch.threshold"])["value"].as_f64(), Some(80.0));
     let listing = sb.ok(&["config"]);
     assert!(listing.contains("autoswitch.threshold                 80"), "{listing}");
-    assert!(listing.contains("autoswitch.strategy                  weekly-first  (default)"), "{listing}");
+    assert!(listing.contains("autoswitch.strategy                  best    (default)"), "{listing}");
     let out = sb.run(&["config", "set", "autoswitch.threshold", "150"]);
     assert_eq!(out.status.code(), Some(1));
     assert!(stderr(&out).contains("autoswitch.threshold must be between 40 and 99.9"));
-    assert!(sb.ok(&["config", "unset", "autoswitch.threshold"]).contains("unset (default: 99.9)"));
+    assert!(sb.ok(&["config", "unset", "autoswitch.threshold"]).contains("unset (default: 90)"));
     assert!(sb.ok(&["config", "path"]).trim().ends_with("settings.json"));
 }
 
@@ -929,8 +930,8 @@ fn two_read_accounts() -> TwoRead {
     serve_usage(&sb, "at-b1", (50.0, five), (10.0, seven));
     sb.ok(&["list", "--json"]);
     let tail = |pct: u32, at: i64, left: &str| format!(" {pct}%   resets {:<12}  in {left}", clock(at));
-    // Thirty cells, the tick of the 99.9% line on the last one.
-    let bar = |pct: usize| format!("{}{}┃", "━".repeat(pct * 30 / 100), "─".repeat(29 - pct * 30 / 100));
+    // Thirty cells, the tick of the 90% line at index 27.
+    let bar = |pct: usize| format!("{}{}┃──", "━".repeat(pct * 30 / 100), "─".repeat(27 - pct * 30 / 100));
     let plain = |pct: u32| [format!("5h: {}", tail(pct, five, "1h 59m")), format!("7d: {}", tail(10, seven, "2d 23h"))];
     let bars = |pct: u32| {
         [
@@ -960,7 +961,7 @@ fn a_terminal_gets_usage_bars_and_a_pipe_the_plain_layout() {
     let expected = listing("  1  alice@example.com  · Max 5x", "  2  bob@example.com  [ACTIVE]  · Max 5x", &bars);
     assert_eq!(on_terminal(&sb, 100, &["list"]), expected);
     assert_eq!(on_terminal(&sb, 100, &["list", "--cached"]), expected);
-    assert!(expected.contains("├ 5h: ━━━━━━━━━━━━━━━──────────────┃  50%   resets "), "{expected}");
+    assert!(expected.contains("├ 5h: ━━━━━━━━━━━━━━━────────────┃──  50%   resets "), "{expected}");
 }
 
 #[test]
@@ -1004,7 +1005,7 @@ fn bar_colours_follow_the_terminal_and_the_theme() {
     };
     let truecolor = run(&[("COLORTERM", "truecolor"), ("TERM", "xterm-256color")]);
     assert!(truecolor.contains("\x1b[38;2;135;175;135m━\x1b[0m\x1b[38;2;58;58;58m─\x1b[0m"), "{truecolor}");
-    assert!(truecolor.contains("\x1b[38;2;215;175;95m┃\x1b[0m \x1b[38;2;135;175;135m 20%\x1b[0m"), "{truecolor}");
+    assert!(truecolor.contains("\x1b[38;2;215;175;95m┃\x1b[0m\x1b[38;2;58;58;58m─\x1b[0m\x1b[38;2;58;58;58m─\x1b[0m \x1b[38;2;135;175;135m 20%\x1b[0m"), "{truecolor}");
     assert!(truecolor.contains("  \x1b[1;38;2;20;20;20;48;2;215;135;95m ACTIVE \x1b[0m"), "{truecolor}");
     assert!(truecolor.contains("\x1b[38;2;215;135;95mMax 5x\x1b[0m"), "{truecolor}");
     assert!(run(&[("TERM", "xterm-256color")]).contains("\x1b[38;5;108m━\x1b[0m\x1b[38;5;237m─\x1b[0m"));
@@ -1070,7 +1071,11 @@ fn usable_first_orders_accounts_by_when_they_can_be_used() {
         sorted["accounts"].as_array().unwrap().iter().map(|r| r["number"].as_i64().unwrap()).collect();
     assert_eq!(numbers, [2, 3, 1, 4]);
     assert_eq!(sorted["activeAccountNumber"], 3);
-    assert_eq!(sorted["accounts"][2], rows[0]);
+    // The second process reads the same snapshot at a later instant.
+    for key in ["number", "email", "usableAt", "usageFetchedAt", "usageStatus", "plan"] {
+        assert_eq!(sorted["accounts"][2][key], rows[0][key]);
+    }
+    assert!(sorted["accounts"][2]["usageAgeSeconds"].as_f64().unwrap() >= rows[0]["usageAgeSeconds"].as_f64().unwrap());
     assert!(sb.json(&["status", "--json"])["active"].get("usableAt").is_none());
 
     // Without the flag the human view is as it was.
@@ -1133,6 +1138,7 @@ fn a_reading_too_old_to_act_on_sorts_with_the_unknown() {
 #[test]
 fn a_reported_limit_blocks_an_account_its_usage_reading_calls_usable() {
     let (sb, _) = three_weekly_accounts();
+    sb.ok(&["config", "set", "autoswitch.limitWatch", "true"]);
     sb.server.set_weekly("at-1", 99.0, 3 * 86400, None);
     sb.ok(&["switch", "1"]);
     sb.ok(&["list", "--json"]);
@@ -1161,7 +1167,7 @@ fn a_reported_limit_blocks_an_account_its_usage_reading_calls_usable() {
     let drawn = on_terminal(&sb, 100, &["list", "--cached", "--usable-first"]);
     assert_eq!(listed(&drawn), ["two@example.com", "three@example.com", "one@example.com"]);
     let rows: Vec<&str> = drawn.lines().skip_while(|line| !line.contains("one@")).skip(1).take(2).collect();
-    assert!(rows[0].starts_with("     ├ 7d:    ━━━") && rows[0].contains("┃  99%   resets "), "{drawn}");
+    assert!(rows[0].starts_with("     ├ 7d:    ━━━") && rows[0].contains("┃━╸  99%   resets "), "{drawn}");
     assert!(rows[1].starts_with("     └ limit: weekly limit hit  ") && rows[1].ends_with("  in 1d 23h"), "{drawn}");
     let column = |row: &str| row.find("resets ").map(|at| row[..at].chars().count());
     assert_eq!(column(rows[0]), column(rows[1]), "{drawn}");
@@ -1193,4 +1199,48 @@ fn usable_first_belongs_to_list() {
         json!({"schemaVersion": 1, "activeAccountNumber": null, "accounts": []})
     );
     assert!(sb.ok(&["help"]).contains("\n  --usable-first        order accounts by when they can be used"));
+}
+
+#[test]
+fn a_moved_placeholder_never_receives_another_tokens_update() {
+    let sb = Sandbox::new("linux");
+    sb.ok(&["add-token", "sk-ant-oat01-first", "--slot", "2"]);
+    sb.ok(&["move", "2", "1"]);
+    let out = sb.run(&["add-token", "sk-ant-oat01-new", "--slot", "2", "--yes"]);
+    assert!(!out.status.success());
+    assert!(stderr(&out).contains("--email"));
+    sb.ok(&["add-token", "sk-ant-oat01-new"]);
+    assert!(sb.backup(1, "setup-token-2@token.local").contains("first"));
+    assert!(sb.backup(3, "setup-token-3@token.local").contains("new"));
+}
+
+#[test]
+fn migration_resumes_without_losing_files_already_moved() {
+    let sb = Sandbox::new("linux");
+    let old = sb.home().join(".claude-swap-backup");
+    let new = sb.data();
+    std::fs::create_dir_all(&old).unwrap();
+    std::fs::create_dir_all(&new).unwrap();
+    std::fs::write(new.parent().unwrap().join(".claude-swap.migrating"), "").unwrap();
+    std::fs::write(new.join("already"), "one").unwrap();
+    std::fs::write(old.join("remaining"), "two").unwrap();
+    sb.ok(&["config", "set", "run.shareHistory", "off"]);
+    assert_eq!(std::fs::read_to_string(new.join("already")).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(new.join("remaining")).unwrap(), "two");
+    assert_eq!(sb.ok(&["config", "get", "run.shareHistory"]).trim(), "false");
+    sb.ok(&["config", "set", "run.shareHistory", "on"]);
+    assert_eq!(sb.ok(&["config", "get", "run.shareHistory"]).trim(), "true");
+}
+
+#[test]
+fn manual_dashboard_in_a_pipe_is_a_single_local_snapshot() {
+    let Fleet { sb, .. } = two_accounts("linux");
+    sb.server.clear_log();
+    for args in [vec!["tui"], vec!["watch", "--cached"], vec!["tui", "--cached"]] {
+        let out = sb.ok(&args);
+        assert!(out.contains("alice@example.com") && !out.contains('\x1b'));
+    }
+    assert!(sb.server.log().is_empty());
+    assert_eq!(sb.run(&["watch", "--cached", "--auto"]).status.code(), Some(2));
+    assert_eq!(sb.run(&["tui", "--interval", "inf"]).status.code(), Some(2));
 }

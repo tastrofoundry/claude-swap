@@ -209,7 +209,11 @@ pub fn scan_live_sessions(config_dir: &Path) -> (Vec<ClaudeSession>, usize) {
     let mut unreadable = 0;
     // (procStart, session) of every record whose pid is alive.
     let mut alive: Vec<(String, ClaudeSession)> = Vec::new();
-    for entry in entries.flatten() {
+    for entry in entries {
+        let Ok(entry) = entry else {
+            unreadable += 1;
+            continue;
+        };
         let path = entry.path();
         if path.extension().and_then(|e| e.to_str()) != Some("json") {
             continue;
@@ -524,7 +528,27 @@ fn e_live_login(num: &str) -> Error {
     ))
 }
 
-/// Seed a profile from the account's backup. The caller holds cswap's lock.
+/// Preserve an unreadable file before creating a replacement.
+fn load_profile_config(path: &Path) -> Result<Object> {
+    if is_link(path) {
+        return Err(Error::Session(format!("Refusing linked profile config {}", path.display())));
+    }
+    match jsonio::read_object(path) {
+        JsonRead::Ok(map) => Ok(map),
+        JsonRead::Absent => Ok(Object::new()),
+        JsonRead::Unreadable(_) => {
+            let bytes = fs::read(path)?;
+            let copy = path.with_extension(format!(
+                "json.broken-{}",
+                getrandom::u64().map_err(|_| Error::Session("Could not name config backup".into()))?
+            ));
+            fsutil::atomic_write(&copy, &bytes, true)?;
+            style::warning(&format!("Saved damaged profile config at {}", copy.display()));
+            Ok(Object::new())
+        }
+    }
+}
+
 fn bootstrap(app: &App, dir: &Path, num: &str, email: &str) -> Result<()> {
     // Refuse a second copy of the login Claude Code is using right now: two
     // holders of one refresh token invalidate each other on rotation.
@@ -539,9 +563,6 @@ fn bootstrap(app: &App, dir: &Path, num: &str, email: &str) -> Result<()> {
             return Err(e_live_login(num));
         }
     }
-    // claude reads the Keychain before the file, so an old hashed item would
-    // shadow the new seed.
-    app.store.delete_profile_keychain_entry(&dir.display().to_string());
     if backup.is_empty() {
         return Err(Error::Session(if unreadable {
             format!(
@@ -557,14 +578,19 @@ fn bootstrap(app: &App, dir: &Path, num: &str, email: &str) -> Result<()> {
         Error::Session(format!("Account-{num} has no stored config backup. Re-add with: cswap add --slot {num}"))
     })?;
     fsutil::create_private_dir(dir)?;
+    if !quiescent(dir) {
+        return Err(Error::Session(format!(
+            "Account-{num} has a running session or unreadable session records. Close the session before retrying."
+        )));
+    }
+    let _cfg = DirLock::acquire(&dir.join(".claude.json.lock"), DEFAULT_TIMEOUT, CONFIG_STALENESS)?;
+    let profile_config = dir.join(".claude.json");
+    let mut doc = load_profile_config(&profile_config)?;
+    app.store.delete_profile_keychain_entry(&dir.display().to_string());
     // Plaintext on every platform, by design: cswap never writes claude's
     // hashed Keychain format, and claude migrates the seed on first write.
     fsutil::atomic_write_text(&dir.join(".credentials.json"), &backup)?;
-    let profile_config = dir.join(".claude.json");
-    let mut doc = match jsonio::read_object(&profile_config) {
-        JsonRead::Ok(map) => map,
-        _ => Object::new(),
-    };
+
     doc.insert("oauthAccount".into(), oauth_account);
     doc.insert("hasCompletedOnboarding".into(), json!(true));
     if !doc.contains_key("theme") {
@@ -968,11 +994,23 @@ fn setup_session(
         sync_sharing(&dir, opts.share, share_history);
         return Ok((dir, num.to_string()));
     }
+    if !quiescent(&dir) {
+        return Err(Error::Session(format!(
+            "Account-{num} has a running session or unreadable session records. Close the session before retrying."
+        )));
+    }
     // Freshen the stored token before seeding. This spends the backup's
     // refresh grant, so it goes through the consume gate, outside the lock.
     let pre = app.store.read_backup(num, email);
     if !pre.is_empty() && (creds::extract_refresh_token(&pre).is_some() || creds::credential_object(&pre).is_none()) {
         let out = refresh::consume_backup_grant(app, num, email, &pre);
+        if out.error.as_deref() == Some("invalid_grant") {
+            if let Some(fp) = out.consumed_fp.as_deref() {
+                if let Err(e) = app.usage.record_rejection(num, identity, fp) {
+                    log::warn(format!("Could not mark Account-{num} as rejected: {e}"));
+                }
+            }
+        }
         match (out.error.as_deref(), out.credentials.is_some()) {
             (Some(_), true) if out.stashed => {
                 return Err(Error::Session(format!(
@@ -989,6 +1027,9 @@ fn setup_session(
                 )))
             }
             (Some("live-login"), _) => return Err(e_live_login(num)),
+            (Some("invalid_grant" | "no_refresh_token" | "wrong-account"), _) => {
+                return Err(Error::Session(format!("Account-{num} needs a new login. Run cswap login {num}.")))
+            }
             (Some(_), false) => style::warning(&format!(
                 "Could not refresh the token for Account-{num}; continuing with the stored credentials."
             )),
@@ -1124,13 +1165,8 @@ pub fn run(app: &App, identifier: Option<&str>, opts: &RunOptions, claude_args: 
     // The guards and the fast path below judge this account, so it is the
     // one the profile set-up has to find under `identifier` as well.
     let identity = (email.clone(), org_uuid.clone());
-    if app.roster_required()?.is_api_key(&num) {
-        return Err(Error::Session(format!(
-            "Account-{num} ({email}) is an API-key account; 'cswap run' (session mode) does not \
-             support API-key accounts. Use 'cswap switch {num}' to make it your default login instead."
-        )));
-    }
-    let is_default = default_login_account(app).as_ref() == Some(&identity);
+    let api_key = app.roster_required()?.is_api_key(&num);
+    let is_default = !api_key && default_login_account(app).as_ref() == Some(&identity);
     let signed_out = is_default && default_login_signed_out(app);
     if signed_out {
         crate::out!(
@@ -1191,6 +1227,37 @@ pub fn run(app: &App, identifier: Option<&str>, opts: &RunOptions, claude_args: 
             "Ignoring {CREDENTIAL_STORE_ENV_VAR} for this session: it would make Claude Code read its login from \
              another credential store than the selected account's profile."
         ));
+    }
+    if api_key {
+        let dir = session_dir(&app.paths, &num, &email);
+        let mut cmd = session_command(&claude, &dir);
+        {
+            let _lock = FileLock::acquire(&app.paths.lock_file)?;
+            resolve_expecting(app, &num, Some(&identity))?;
+            let (key, unreadable) = app.store.read_backup_ex(&num, &email);
+            let key = key.trim();
+            if unreadable || !creds::looks_like_api_key(key) {
+                return Err(Error::Session(format!("Account-{num} has no readable API key.")));
+            }
+            fsutil::create_private_dir(&dir)?;
+            {
+                let _cfg = DirLock::acquire(&dir.join(".claude.json.lock"), DEFAULT_TIMEOUT, CONFIG_STALENESS)?;
+                let path = dir.join(".claude.json");
+                let mut doc = load_profile_config(&path)?;
+                doc.insert("hasCompletedOnboarding".into(), json!(true));
+                crate::store::approve_api_key(&mut doc, key);
+                jsonio::write_object(&path, &doc)?;
+            }
+            sync_sharing(
+                &dir,
+                opts.share,
+                opts.share_history.unwrap_or_else(|| app.settings.get_bool("run.shareHistory")),
+            );
+            cmd.env_remove("ANTHROPIC_BASE_URL").env("ANTHROPIC_API_KEY", key);
+        }
+        crate::out!("{} Account-{num} ({email}) {}", accent("Launching"), muted("[session mode]"));
+        cmd.args(claude_args);
+        return Err(exec(cmd));
     }
     let (dir, num) = setup_session(app, &claude, &identifier, &identity, opts)?;
     crate::out!("{} Account-{num} ({email}) {}", accent("Launching"), muted("[session mode]"));

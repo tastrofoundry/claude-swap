@@ -175,13 +175,22 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
         if current.is_empty() {
             return RefreshOutcome::failed("transient"); // slot removed meanwhile
         }
+        let Ok(roster) = app.roster_required() else { return RefreshOutcome::failed("transient") };
+        if roster.email(num) != email {
+            return RefreshOutcome::failed("wrong-account");
+        }
+        let fits = |login: &str| {
+            creds::login_account_ids(login).is_none_or(|(id, org)| roster.login_ids_fit(num, &id, &org) != Some(false))
+        };
         let mut input = current.clone();
         // An exited session may have rotated past the backup: its profile
         // then holds the live generation.
         let dir = session::session_dir(&app.paths, num, email);
         if dir.is_dir() && session::quiescent(&dir) && !session::is_session_stale(&dir) {
             if let Some(profile) = session::read_session_credentials(&app.store, &dir) {
-                let identity_ok = session::read_session_identity(&dir).is_some_and(|(e, _)| e == email);
+                let identity_ok = session::read_session_identity(&dir)
+                    .is_some_and(|(e, org)| e == email && org == roster.org_uuid(num))
+                    && fits(&profile);
                 let newer = creds::access_token_expires_at_ms(&profile).unwrap_or(0)
                     > creds::access_token_expires_at_ms(&current).unwrap_or(0);
                 if identity_ok && has_both_tokens(&profile) && fp(&profile) != fp(&current) && newer {
@@ -191,6 +200,9 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
                     input = profile;
                 }
             }
+        }
+        if !fits(&input) {
+            return RefreshOutcome::failed("wrong-account");
         }
         let consumed = fp(&input);
         (input, consumed)

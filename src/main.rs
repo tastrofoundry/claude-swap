@@ -10,6 +10,8 @@ mod autoswitch;
 mod cli;
 mod collect;
 mod creds;
+#[cfg(unix)]
+mod dashboard;
 mod desktop;
 mod display;
 mod error;
@@ -22,6 +24,7 @@ mod log;
 mod mappings;
 mod oauth;
 mod paths;
+mod pin;
 mod plans;
 mod platform;
 mod proc;
@@ -33,6 +36,8 @@ mod signin;
 mod store;
 mod style;
 mod switch;
+#[cfg(unix)]
+mod terminal;
 mod timefmt;
 mod tokens;
 mod transfer;

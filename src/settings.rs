@@ -57,7 +57,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "autoswitch.threshold",
         kind: Kind::Float(40.0, 99.9),
-        default: Default::Num(99.9),
+        default: Default::Num(90.0),
         help: "Switch when the 5h window (or any window, if no weekly line) reaches this pct",
     },
     Spec {
@@ -87,7 +87,7 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "autoswitch.strategy",
         kind: Kind::Choice(STRATEGIES),
-        default: Default::Text("weekly-first"),
+        default: Default::Text("best"),
         help: "How auto-switch picks the target account",
     },
     Spec {
@@ -105,20 +105,20 @@ pub const SPECS: &[Spec] = &[
     Spec {
         key: "autoswitch.model",
         kind: Kind::Str,
-        default: Default::Text("all"),
+        default: Default::Unset,
         help: "Also switch on these models' weekly limits (all, none, or names such as Fable or Fable,Opus)",
     },
     Spec {
         key: "autoswitch.limitWatch",
         kind: Kind::Bool,
-        default: Default::Bool(true),
+        default: Default::Bool(false),
         help: "Switch at once when Claude Code reports a usage limit (read from its session logs; no usage requests)",
     },
     Spec {
         key: "autoswitch.nearLimitIntervalSeconds",
         kind: Kind::Float(30.0, 600.0),
-        default: Default::Num(60.0),
-        help: "Usage poll interval for the active account within 2 points of its switch line while Claude Code is busy",
+        default: Default::Unset,
+        help: "Optional usage poll interval for the active account within 2 points of its switch line while Claude Code is busy",
     },
     Spec {
         key: DIALOG_KEY,
@@ -186,8 +186,8 @@ fn default_value(spec: &Spec) -> Value {
 
 fn bool_word(text: &str) -> Option<bool> {
     match text.trim().to_lowercase().as_str() {
-        "true" | "1" | "yes" => Some(true),
-        "false" | "0" | "no" => Some(false),
+        "true" | "1" | "yes" | "on" => Some(true),
+        "false" | "0" | "no" | "off" => Some(false),
         _ => None,
     }
 }
@@ -240,7 +240,7 @@ fn strict(spec: &Spec, raw: &str) -> Result<Value> {
     match spec.kind {
         Kind::Bool => bool_word(raw)
             .map(|b| json!(b))
-            .ok_or_else(|| Error::Config(format!("{key} expects true or false (or 1/0, yes/no), got '{raw}'"))),
+            .ok_or_else(|| Error::Config(format!("{key} expects true or false (or 1/0, yes/no, on/off), got '{raw}'"))),
         Kind::Choice(choices) => {
             if choices.contains(&raw) {
                 Ok(json!(raw))
@@ -796,7 +796,7 @@ pub fn help_text() -> String {
         let range = match s.kind {
             Kind::Float(lo, hi) => format!("{}–{}", crate::usage::fmt_g(lo), crate::usage::fmt_g(hi)),
             Kind::Int(lo, hi) => format!("{lo}–{hi}"),
-            Kind::Bool => "true|false".into(),
+            Kind::Bool => "true|false|on|off".into(),
             Kind::Choice(c) => c.join("|"),
             Kind::Str => "text".into(),
         };
@@ -877,9 +877,12 @@ mod tests {
     fn defaults_and_lenient_clamping() {
         let dir = tempfile::tempdir().unwrap();
         let s = Settings::load(dir.path());
-        assert_eq!(s.get_f64("autoswitch.threshold"), 99.9);
-        assert_eq!(s.get_string("autoswitch.strategy"), "weekly-first");
-        assert_eq!(AutoSettings::from(&s).models(), vec!["all"]);
+        assert_eq!(s.get_f64("autoswitch.threshold"), 90.0);
+        assert_eq!(s.get_string("autoswitch.strategy"), "best");
+        let auto = AutoSettings::from(&s);
+        assert!(auto.models().is_empty());
+        assert!(!auto.limit_watch);
+        assert_eq!(auto.near_limit_interval_seconds, 0.0);
         assert_eq!(s.get_opt_f64("autoswitch.weeklyThreshold"), None);
         assert!(s.get_bool("run.shareHistory"));
         write(
@@ -890,7 +893,7 @@ mod tests {
         );
         let s = Settings::load(dir.path());
         assert_eq!(s.get_f64("autoswitch.threshold"), 99.9);
-        assert_eq!(s.get_string("autoswitch.strategy"), "weekly-first");
+        assert_eq!(s.get_string("autoswitch.strategy"), "best");
         assert_eq!(s.get("autoswitch.unhealthyTicks"), json!(1));
         assert!(s.get_bool("autoswitch.includeApiKeyAccounts"));
         // A non-boolean outside the autoswitch section falls back to the default.

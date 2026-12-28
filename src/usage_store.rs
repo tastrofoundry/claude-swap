@@ -30,6 +30,7 @@ const RATE_LIMIT_TRUST_MAX_AGE_S: f64 = 7200.0;
 const CLAIM_TTL_S: f64 = 90.0;
 const LEGACY_CLAIM_TTL_S: f64 = 10.0;
 const BACKOFF_BASE_S: f64 = 30.0;
+pub const NO_PLAN: &str = "oauth_not_allowed_for_organization";
 const BACKOFF_CAP_S: f64 = 600.0;
 const BACKOFF_MAX_SHIFT: i64 = 32;
 const EDGE_BACKOFF_S: f64 = 300.0;
@@ -503,7 +504,13 @@ impl UsageStore {
                         }
                         row.insert(
                             "backoffUntil".into(),
-                            json!(now + failure_backoff(failures, outcome.retry_after_s, rate_limited)),
+                            json!(
+                                now + if kind == NO_PLAN {
+                                    86400.0
+                                } else {
+                                    failure_backoff(failures, outcome.retry_after_s, rate_limited)
+                                }
+                            ),
                         );
                         if kind == "invalid_grant" || kind == "no_refresh_token" {
                             row.insert("authDeadStrikes".into(), json!(i(&row, "authDeadStrikes") + 1));
@@ -522,8 +529,23 @@ impl UsageStore {
         Ok(accepted)
     }
 
-    /// Lift a slot's dead-token quarantine after its credential was replaced
-    /// (add, add-token, login, import).
+    /// A refusal outside the usage polling loop also binds this generation.
+    pub fn record_rejection(&self, num: &str, identity: &(String, String), fingerprint: &str) -> Result<()> {
+        fsutil::create_private_dir(&self.dir)?;
+        let _lock = self.lock()?;
+        let mut accounts = self.read_accounts();
+        let mut row = accounts.get(num).and_then(Value::as_object).cloned().unwrap_or_else(|| fresh_row(identity));
+        if !row_matches(&row, identity) {
+            return Ok(());
+        }
+        row.insert("authDeadStrikes".into(), json!(AUTH_DEAD_STRIKES));
+        row.insert("struckFingerprint".into(), json!(fingerprint));
+        row.insert("lastError".into(), json!("invalid_grant"));
+        accounts.insert(num.into(), Value::Object(row));
+        self.write_accounts(accounts)
+    }
+
+    /// Lift a slot’s quarantine when its login is replaced.
     pub fn clear_dead_token(&self, identities: &Identities) -> Result<()> {
         if identities.is_empty() || !self.file().exists() {
             return Ok(());
@@ -796,6 +818,18 @@ mod tests {
         let outcomes = HashMap::from([("1".to_string(), FetchRecord::ok(Some(usage(99.0))))]);
         let accepted = store.record(&outcomes, &ids(), &old, &HashMap::new(), now + 201.0).unwrap();
         assert!(accepted.is_empty());
+    }
+
+    #[test]
+    fn organization_without_plan_waits_one_day() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        let claims = reserve_one(&store, ReserveMode::OnDemand, now);
+        let errors = HashMap::from([("1".to_owned(), FetchRecord::error(NO_PLAN))]);
+        store.record(&errors, &ids(), &claims, &HashMap::new(), now).unwrap();
+        assert!(reserve_one(&store, ReserveMode::Urgent, now + 86399.0).is_empty());
+        assert_eq!(reserve_one(&store, ReserveMode::Urgent, now + 86400.0).len(), 1);
     }
 
     #[test]

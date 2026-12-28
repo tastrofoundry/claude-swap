@@ -22,16 +22,16 @@ use crate::usage::{self, compute_pace};
 use crate::usage_store::{Decision, ReserveMode, UsageEntry, SERVE_TTL_S};
 
 /// How far ahead a stored login's expiry is worth showing.
-const LOGIN_DUE_WITHIN_S: f64 = 7.0 * 86400.0;
+pub(crate) const LOGIN_DUE_WITHIN_S: f64 = 7.0 * 86400.0;
 /// A plan label not refreshed for this long is shown with its age.
-const PLAN_STALE_S: f64 = 12.0 * 3600.0;
+pub(crate) const PLAN_STALE_S: f64 = 12.0 * 3600.0;
 
 /// The terminal layout of the same views. A child module, so that it words
 /// its lines with the helpers below.
 #[path = "bars.rs"]
-mod bars;
+pub(crate) mod bars;
 
-fn ago(seconds: f64) -> String {
+pub(crate) fn ago(seconds: f64) -> String {
     let s = seconds.max(0.0) as i64;
     if s < 60 {
         "just now".into()
@@ -44,7 +44,7 @@ fn ago(seconds: f64) -> String {
     }
 }
 
-fn money(value: f64) -> String {
+pub(crate) fn money(value: f64) -> String {
     let cents = (value * 100.0).round() as i64;
     let whole = (cents / 100).abs().to_string();
     let mut grouped = String::new();
@@ -586,7 +586,9 @@ fn render_list_ordered(
                 line
             }
         });
-        for line in entry_block(layout.as_ref(), block, num, now) {
+        for line in
+            entry_block(layout.as_ref().map(|l| l.for_account(roster.policy(num).threshold)).as_ref(), block, num, now)
+        {
             out.push(format!("     {line}"));
         }
         if token_status {
@@ -834,6 +836,12 @@ fn plan_json(collected: &Collected, roster: &Roster, num: &str) -> Option<Value>
 /// The `cswap list --json` document. With `usable_first` the accounts come
 /// in the order of `listing_order`.
 pub fn list_payload(app: &App, cached: bool, usable_first: bool) -> Result<Value> {
+    snapshot(app, cached, usable_first, false)
+}
+
+/// Private snapshots include the UUID to bind a confirmation to the account
+/// displayed. Keep it out of the public JSON schema.
+pub(crate) fn snapshot(app: &App, cached: bool, usable_first: bool, dashboard: bool) -> Result<Value> {
     let Some(roster) = roster_for(app, cached)? else {
         return Ok(json!({"schemaVersion": 1, "activeAccountNumber": null, "accounts": []}));
     };
@@ -849,6 +857,14 @@ pub fn list_payload(app: &App, cached: bool, usable_first: bool) -> Result<Value
         let org = roster.org_uuid(&num);
         let mut row = Object::new();
         row.insert("number".into(), json!(n));
+        if dashboard {
+            row.insert("uuid".into(), json!(roster.uuid(&num)));
+            // Retain only the engine's usage input for interactive threshold changes.
+            // This private field never goes into list/status JSON.
+            if let Some(last) = &entry.last_good {
+                row.insert("rotationUsage".into(), last.clone());
+            }
+        }
         let email = roster.email(&num);
         row.insert("email".into(), json!(if email.is_empty() { "unknown".to_string() } else { email }));
         row.insert("organizationName".into(), json!(roster.org_name(&num)));
@@ -894,6 +910,9 @@ pub fn list_payload(app: &App, cached: bool, usable_first: bool) -> Result<Value
         collected.active_num.as_ref().and_then(|n| n.parse::<i64>().ok()).map_or(Value::Null, |n| json!(n)),
     );
     doc.insert("accounts".into(), Value::Array(rows));
+    if dashboard {
+        return Ok(Value::Object(doc));
+    }
     let duplicates = duplicate_warnings(&roster, &collected, &order);
     if !duplicates.is_empty() {
         doc.insert("duplicateAccountWarnings".into(), json!(duplicates));
@@ -947,7 +966,7 @@ pub fn status(app: &App, cached: bool) -> Result<()> {
     let hits = limitwatch::standing_hits(&limitwatch::recorded_hits(&app.paths.root), &num, &entry, now);
     let block = bars::Block { entry, login_expires_at: login_expiry(&collected, &num), hits };
     let layout = bars::layout(app, 2, std::slice::from_ref(&block), now);
-    for line in entry_block(layout.as_ref(), &block, &num, now) {
+    for line in entry_block(layout.map(|l| l.for_account(roster.policy(&num).threshold)).as_ref(), &block, &num, now) {
         crate::out!("  {line}");
     }
     Ok(())

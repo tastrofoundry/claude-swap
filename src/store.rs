@@ -162,6 +162,24 @@ pub struct CredentialStore {
     backup_cache: Mutex<BackupReadCache>,
 }
 
+pub fn approve_api_key(cfg: &mut Object, api_key: &str) {
+    let approved = approved_form(api_key);
+    let mut responses = match cfg.remove("customApiKeyResponses") {
+        Some(Value::Object(m)) => m,
+        _ => Object::new(),
+    };
+    let mut list = match responses.remove("approved") {
+        Some(Value::Array(a)) => a,
+        _ => Vec::new(),
+    };
+    if !list.iter().any(|v| v.as_str() == Some(approved.as_str())) {
+        list.push(Value::String(approved.clone()));
+    }
+    responses.insert("approved".into(), Value::Array(list));
+    responses.entry("rejected").or_insert_with(|| json!([]));
+    cfg.insert("customApiKeyResponses".into(), Value::Object(responses));
+}
+
 impl CredentialStore {
     pub fn new(platform: Platform, paths: DataPaths, kc: Box<dyn Keychain>) -> Self {
         CredentialStore {
@@ -507,22 +525,8 @@ impl CredentialStore {
                 Err(e) => log::warn(format!("Managed-key Keychain write failed, falling back to config: {e}")),
             }
         }
-        let approved = approved_form(api_key);
         self.update_global_config(|cfg| {
-            let mut responses = match cfg.remove("customApiKeyResponses") {
-                Some(Value::Object(m)) => m,
-                _ => Object::new(),
-            };
-            let mut list = match responses.remove("approved") {
-                Some(Value::Array(a)) => a,
-                _ => Vec::new(),
-            };
-            if !list.iter().any(|v| v.as_str() == Some(approved.as_str())) {
-                list.push(Value::String(approved.clone()));
-            }
-            responses.insert("approved".into(), Value::Array(list));
-            responses.entry("rejected").or_insert_with(|| json!([]));
-            cfg.insert("customApiKeyResponses".into(), Value::Object(responses));
+            approve_api_key(cfg, api_key);
             if wrote_to_keychain {
                 // The Keychain holds the key; keep it out of plaintext config.
                 cfg.remove("primaryApiKey");

@@ -73,7 +73,14 @@ pub fn build_usage_result(raw: &Value, now: f64) -> Result<Option<Value>, FetchE
         let enabled = extra.get("is_enabled").and_then(Value::as_bool).unwrap_or(false);
         let used = extra.get("used_credits").and_then(Value::as_f64);
         let limit = extra.get("monthly_limit").and_then(Value::as_f64);
-        let pct = extra.get("utilization").and_then(Value::as_f64);
+        let pct = match extra.get("utilization") {
+            None | Some(Value::Null) => used
+                .zip(limit)
+                .filter(|(_, limit)| *limit > 0.0)
+                .map(|(used, limit)| used / limit * 100.0)
+                .filter(|pct| pct.is_finite()),
+            Some(value) => value.as_f64(),
+        };
         if let (true, Some(used), Some(limit), Some(pct)) = (enabled, used, limit, pct) {
             let mut spend = Object::new();
             // The API reports cents.
@@ -479,6 +486,16 @@ mod tests {
                 {"scope": {"model": {"display_name": ""}}, "percent": 9}
             ]
         })
+    }
+
+    #[test]
+    fn derives_missing_utilization_for_capped_spend() {
+        for (used, pct) in [(0, 0.0), (125, 2.5)] {
+            let doc =
+                json!({"extra_usage":{"is_enabled":true,"used_credits":used,"monthly_limit":5000,"utilization":null}});
+            let result = build_usage_result(&doc, 0.0).unwrap().unwrap();
+            assert_eq!(result["spend"]["pct"], pct);
+        }
     }
 
     #[test]

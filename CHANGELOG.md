@@ -1,5 +1,22 @@
 # Changelog
 
+## Unreleased
+
+- Matched the Python dashboard’s colours, spacing, bold aliases and usage indicators. Added weekly pace warnings, local reset clocks, plan and login details, model limits and an Auto view ordered by headroom.
+
+- Bare `cswap` and `tui` open the account overview and action menu. Choose Auto-switch view (`g`) for a dry-run, then press `l` and confirm to go live. Esc stops Auto and returns to the menu. The active account expands in place with usage bars and reset times. Watch shows all cards and Auto shows recent decisions. Theme offers a session-only ASCII animation. Added switch confirmation and a read-only `--cached` view.
+- Restored the upstream defaults of 90%, `best` and account-wide limits. Log monitoring and additional near-limit polling now require explicit settings. Existing settings remain in effect.
+- On Unix the idle dashboard and auto loop sleep until input, a signal or the next scheduled check. The dashboard redraws only changed rows.
+
+Updates for [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/tree/v1.9.0)
+
+- Added API-key session launches, `tui --auto`, `watch --auto`, `--no-mouse`, and `on` and `off` for boolean settings.
+- Added a handoff to the optional upstream pin proxy for Remote Control.
+- Usage bars respect account thresholds. Capped spend shows zero when the server omits utilization. Organizations with no plan back off for a day.
+- Automatic switching accepts held usage readings, respects exhausted accounts’ poll intervals, and skips rejected logins or unreadable session records.
+- Preserved newer backups and damaged profile configs. Added checks for slot moves, removals, conflicting placeholder addresses, stale locks and interrupted migrations.
+- Adopted the upstream development branch’s `.auto-live.lock` to coordinate live engines.
+
 ## 0.2.0
 
 Follows [claude-swap](https://github.com/realiti4/claude-swap) 1.7.0 (from 1.3.0), and adds switching at the limit.

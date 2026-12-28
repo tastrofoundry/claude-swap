@@ -48,6 +48,7 @@ Commands:
   cswap run <num|email> [-- ...]   run as an account, this terminal only
   cswap run                        run the current dir's mapped account
   cswap rc <num|email> [name]      Remote Control as an account
+  cswap pin <num|email>|--clear    Remote Control pin (requires claude-swap[pin] 1.9+)
   cswap desktop <num|email>        Claude Desktop window for an account (macOS)
   cswap desktop                    list the Claude Desktop windows
   cswap map <num|email> [path]     map a directory to an account
@@ -65,20 +66,25 @@ Commands:
   cswap export <path>              export accounts
   cswap import <path>              import accounts
   cswap import-usage <path>        adopt usage another machine read (list --json)
-  cswap watch                      live usage for every account (also: bare cswap)
+  cswap tui                        account menu (also: bare cswap); g opens Auto preview
+  cswap tui --auto                 start the Auto view live
+  cswap watch                      dashboard with live usage refresh
+  cswap tui --cached               read-only dashboard without network access
   cswap purge                      remove all cswap data
 
-Aliases: ls=list  rm=remove  tui=watch
+Aliases: ls=list  rm=remove
 
 options:
   -h, --help            show this help message and exit
   --version             show the version and exit
   --debug               enable debug logging
+  --auto                start live auto-switching in tui or watch
+  --no-mouse            keep terminal mouse selection (the default in this build)
   --token-status        show source-labelled OAuth token diagnostics (with 'list')
   --usable-first        order accounts by when they can be used: usable now first, then those
                         at a limit by when it resets (with 'list')
   --cached              show stored readings only: no network, no token refresh, nothing
-                        written (with 'list' or 'status')
+                        written (with 'list', 'status', 'watch' or 'tui')
   --json                emit machine-readable JSON to stdout (with 'list', 'status' or 'switch')
   --strategy {best,next-available}
                         with bare 'switch': pick the target by remaining 5h/7d quota
@@ -194,8 +200,10 @@ impl Args {
             Some(raw) => raw
                 .trim()
                 .parse::<f64>()
+                .ok()
+                .filter(|v| v.is_finite())
                 .map(Some)
-                .map_err(|_| Usage(format!("argument {name}: invalid float value: '{raw}'"))),
+                .ok_or_else(|| Usage(format!("argument {name}: invalid float value: '{raw}'"))),
         }
     }
 
@@ -544,7 +552,7 @@ fn cmd_auto(argv: &[String]) -> i32 {
     };
     let mut engine = Engine::new(&app, settings, args.has("--dry-run"), json);
     if args.has("--once") {
-        return match engine.tick() {
+        return match engine.once() {
             Outcome::Switched => 0,
             Outcome::Error => 1,
             Outcome::NoAction => 2,
@@ -663,8 +671,8 @@ fn cmd_simple(argv: &[String], value_flags: &[&str], action: impl FnOnce(&App, &
 
 /// The live dashboard: the `list` view, redrawn as readings come due.
 fn cmd_watch(app: &App, interval: f64) -> Result<()> {
-    let roster = app.roster_migrated()?.ok_or_else(|| Error::Config("No accounts are managed yet".into()))?;
     loop {
+        let roster = app.roster_migrated()?.ok_or_else(|| Error::Config("No accounts are managed yet".into()))?;
         let lines = display::render_list(app, &roster, false, Scope::All);
         // Clear the screen and home the cursor; no alternate screen, so an
         // interrupted watch leaves the terminal as it found it.
@@ -707,6 +715,8 @@ const BOOL_FLAGS: &[&str] = &[
     "--add-account",
     "--purge",
     "--upgrade",
+    "--auto",
+    "--no-mouse",
     "--tui",
     "--watch",
     "--menubar",
@@ -825,7 +835,10 @@ fn validate(action: &str, target: &Option<String>, args: &Args) -> Parsed<()> {
     };
     only("--token-status", &["list"], "--token-status can only be used with 'list'")?;
     only("--usable-first", &["list"], "--usable-first can only be used with 'list'")?;
-    only("--cached", &["list", "status"], "--cached can only be used with 'list' or 'status'")?;
+    only("--cached", &["list", "status", "watch"], "--cached requires list, status, watch or tui")?;
+    if args.has("--cached") && args.has("--auto") {
+        return Err(Usage("--cached cannot be combined with --auto".into()));
+    }
     only("--json", &["list", "status", "switch"], "--json can only be used with 'list', 'status', or 'switch'")?;
     if args.has("--token-status") && args.has("--json") {
         return Err(Usage("--token-status cannot be combined with --json".into()));
@@ -856,7 +869,12 @@ fn validate(action: &str, target: &Option<String>, args: &Args) -> Parsed<()> {
     }
     only("--full", &["export"], "--full can only be used with 'export'")?;
     only("--hold", &["import-usage"], "--hold can only be used with 'import-usage'")?;
+    only("--auto", &["watch"], "--auto requires tui or watch")?;
+    only("--no-mouse", &["watch"], "--no-mouse requires tui or watch")?;
     only("--interval", &["watch"], "--interval can only be used with 'watch'")?;
+    if args.float("--interval")?.is_some_and(|v| std::time::Duration::try_from_secs_f64(v.max(5.0)).is_err()) {
+        return Err(Usage("--interval must be a finite duration in seconds".into()));
+    }
     if let Some(hold) = args.float("--hold")? {
         if !hold.is_finite() || hold < 0.0 {
             return Err(Usage("--hold must be a non-negative number of seconds".into()));
@@ -946,6 +964,32 @@ fn run_main(action: &str, target: Option<String>, args: &Args) -> std::result::R
         "purge" => accounts::purge(&app, yes)?,
         "watch" => {
             let interval = args.float("--interval").map_err(usage_error)?.unwrap_or(30.0).max(5.0);
+            let manual =
+                (args.rest.first().is_some_and(|s| s == "tui") || args.has("--tui")) && !args.has("--interval");
+            #[cfg(unix)]
+            if style::stdin_is_tty() && style::stdout_is_tty() && std::env::var("TERM").as_deref() != Ok("dumb") {
+                let mode = if args.has("--auto") {
+                    crate::dashboard::Mode::Auto
+                } else if args.has("--cached") {
+                    crate::dashboard::Mode::Cached
+                } else if manual {
+                    crate::dashboard::Mode::Manual
+                } else {
+                    crate::dashboard::Mode::Watch
+                };
+                return crate::dashboard::run(&app, mode, args.float("--interval").map_err(usage_error)?);
+            }
+            if args.has("--cached") || (manual && !args.has("--auto")) {
+                display::list_accounts(&app, false, true)?;
+                return Ok(0);
+            }
+            if args.has("--auto") {
+                let mut settings = AutoSettings::from(&app.settings);
+                if args.has("--interval") {
+                    settings.interval_seconds = AutoSettings::clamp("autoswitch.intervalSeconds", interval);
+                }
+                return Ok(Engine::new(&app, settings, false, false).dashboard());
+            }
             cmd_watch(&app, interval)?;
         }
         "upgrade" => {
@@ -969,10 +1013,13 @@ fn usage_error(u: Usage) -> Error {
 
 /// Run the CLI and return the process exit code.
 pub fn main(argv: Vec<String>) -> i32 {
+    if let Some(code) = crate::pin::dispatch(&argv) {
+        return code;
+    }
     let Some(first) = argv.first() else {
         // Bare `cswap`: the dashboard on a terminal, a usage error otherwise.
         if style::stdout_is_tty() && style::stdin_is_tty() {
-            return main(vec!["watch".to_string()]);
+            return main(vec!["tui".to_string()]);
         }
         return usage_exit("no command given — try 'cswap help'");
     };
@@ -1157,6 +1204,15 @@ mod tests {
         assert!(args.has("--browser"));
         let (_, target, _) = parse(&["add-token", "-"]).ok().unwrap();
         assert_eq!(target.as_deref(), Some("-"));
+    }
+
+    #[test]
+    fn dashboard_flags_are_scoped() {
+        for cmd in ["watch", "tui", "--watch", "--tui"] {
+            assert!(parse(&[cmd, "--auto", "--no-mouse"]).is_ok());
+        }
+        assert!(parse(&["list", "--auto"]).is_err());
+        assert!(parse(&["status", "--no-mouse"]).is_err());
     }
 
     #[test]
