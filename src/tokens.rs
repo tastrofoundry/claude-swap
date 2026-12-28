@@ -29,6 +29,7 @@
 //! and writes the same file, so its layout and version are a contract
 //! between the two.
 
+use std::borrow::Cow;
 use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
@@ -478,9 +479,16 @@ fn is_user_prompt(record: &Object) -> bool {
         // Python's `str.strip`, which also counts U+001C..U+001F as blank.
         Some(Value::String(text)) => text.chars().any(|c| !(c.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&c))),
         Some(Value::Array(blocks)) => {
-            let kinds: HashSet<&str> =
-                blocks.iter().filter_map(|block| block.as_object()?.get("type")?.as_str()).collect();
-            !kinds.contains("tool_result") && (kinds.contains("text") || kinds.contains("image"))
+            // A handful of blocks at most: two flags do the set's work.
+            let (mut typed, mut tool) = (false, false);
+            for block in blocks {
+                match block.as_object().and_then(|block| block.get("type")).and_then(Value::as_str) {
+                    Some("tool_result") => tool = true,
+                    Some("text" | "image") => typed = true,
+                    _ => {}
+                }
+            }
+            !tool && typed
         }
         _ => false,
     }
@@ -516,24 +524,25 @@ fn project_name(cwd: &str, home: &str) -> String {
 /// A path's components with `.`, `..` and doubled separators resolved, for
 /// telling whether two spellings name the same folder. Case is folded where
 /// the platform's file names ignore it.
-fn normalized_path(path: &str) -> Vec<String> {
+fn normalized_path(path: &str) -> Vec<Cow<'_, str>> {
     let separators: &[char] = if cfg!(windows) { &['/', '\\'] } else { &['/'] };
     let absolute = path.starts_with(separators);
-    let mut parts: Vec<String> = Vec::new();
+    // Borrowed components: only the case folding Windows needs owns.
+    let mut parts: Vec<Cow<'_, str>> = Vec::new();
     for part in path.split(separators) {
         match part {
             "" | "." => {}
-            ".." if (!absolute && parts.is_empty()) || parts.last().is_some_and(|last| last == "..") => {
-                parts.push(part.to_string())
+            ".." if (!absolute && parts.is_empty()) || parts.last().is_some_and(|last| last.as_ref() == "..") => {
+                parts.push(Cow::Borrowed(part))
             }
             ".." => {
                 parts.pop();
             }
-            _ => parts.push(if cfg!(windows) { part.to_lowercase() } else { part.to_string() }),
+            _ => parts.push(if cfg!(windows) { Cow::Owned(part.to_lowercase()) } else { Cow::Borrowed(part) }),
         }
     }
     if absolute {
-        parts.insert(0, String::new());
+        parts.insert(0, Cow::Borrowed(""));
     }
     parts
 }
@@ -686,7 +695,21 @@ fn parse_iso_date(date: &[u8]) -> Option<NaiveDate> {
 /// time, times cut short after the hour or minute or written without
 /// colons, and offsets down to the second.
 fn parse_iso_timestamp(value: Option<&Value>) -> Option<f64> {
-    let text = value?.as_str()?.replace('Z', "+00:00");
+    let raw = value?.as_str()?;
+    // The form Claude Code writes ends in `Z` for UTC, and nearly every
+    // record carries one of these stamps. Reading that form in place (as
+    // `zulu`, a zero offset) avoids rebuilding the string with `+00:00`
+    // spliced in; a `Z` anywhere else keeps the spliced spelling, so odd
+    // inputs are still read exactly as before.
+    let owned;
+    let (text, zulu) = match raw.strip_suffix('Z') {
+        Some(head) if !head.contains('Z') => (head, true),
+        _ if !raw.contains('Z') => (raw, false),
+        _ => {
+            owned = raw.replace('Z', "+00:00");
+            (owned.as_str(), false)
+        }
+    };
     let date_end = iso_date_length(text.as_bytes())?;
     let date = parse_iso_date(text.as_bytes().get(..date_end)?)?;
     if text.len() == date_end {
@@ -701,6 +724,14 @@ fn parse_iso_timestamp(value: Option<&Value>) -> Option<f64> {
     };
     let [hour, minute, second, micros] = parse_clock(clock.as_bytes())?;
     let wall_clock = date.and_hms_opt(hour, minute, second)?;
+    if zulu {
+        // `Z` after an explicit offset never parsed under the spliced
+        // spelling either (the offset text gains a `+00:00` tail).
+        if offset.is_some() {
+            return None;
+        }
+        return Some((wall_clock.and_utc().timestamp() * 1_000_000 + i64::from(micros)) as f64 / 1e6);
+    }
     let Some((sign, offset)) = offset else {
         return Some(local_to_epoch(wall_clock) as f64 + f64::from(micros) / 1e6);
     };
@@ -859,8 +890,14 @@ fn find_transcripts(root: &Path) -> Vec<PathBuf> {
 /// which holds the user name twice (the home directory, and the project
 /// folder Claude Code names after the working directory).
 fn file_key(path: &Path) -> String {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
     let digest = Sha256::digest(path.as_os_str().as_encoded_bytes());
-    digest[..8].iter().map(|byte| format!("{byte:02x}")).collect()
+    let mut key = String::with_capacity(16);
+    for byte in &digest[..8] {
+        key.push(HEX[usize::from(byte >> 4)] as char);
+        key.push(HEX[usize::from(byte & 0xf)] as char);
+    }
+    key
 }
 
 /// What one transcript line adds to the ledger, with the line itself let go:
@@ -1138,7 +1175,7 @@ impl Ledger {
                 self.sessions.iter().map(|(key, s)| (key, json!([s.account, s.org, s.first_sent, s.begins]))).collect()
             ),
         });
-        let text = ascii_json(&data.to_string());
+        let text = ascii_json(data.to_string());
         let written = self
             .cache_path
             .parent()
@@ -1505,30 +1542,40 @@ impl Ledger {
             }
             // A request before the session's first recognised prompt (a
             // transcript first read mid-session, say) collects under ":0".
-            let key = request
-                .prompt_key
-                .clone()
-                .filter(|key| !key.is_empty())
-                .unwrap_or_else(|| format!("{}:0", request.session));
-            let at = *by_key.entry(key.clone()).or_insert_with(|| {
-                let (ts, project) = match self.prompts.get(&key) {
-                    Some(prompt) => (prompt.ts, prompt.project.clone()),
-                    None => (request.ts, String::new()),
-                };
-                prompts.push(Prompt {
-                    key,
-                    ts,
-                    project,
-                    calls: 0,
-                    sent: 0,
-                    received: 0,
-                    cache_read: 0,
-                    peak_context: 0,
-                    models: Vec::new(),
-                    accounts: Vec::new(),
-                });
-                prompts.len() - 1
-            });
+            // Requests under one prompt share its key: look it up borrowed
+            // and only own a copy the first time the prompt is seen.
+            let fallback;
+            let key: &str = match request.prompt_key.as_deref().filter(|key| !key.is_empty()) {
+                Some(key) => key,
+                None => {
+                    fallback = format!("{}:0", request.session);
+                    &fallback
+                }
+            };
+            let at = match by_key.get(key) {
+                Some(&at) => at,
+                None => {
+                    let (ts, project) = match self.prompts.get(key) {
+                        Some(prompt) => (prompt.ts, prompt.project.clone()),
+                        None => (request.ts, String::new()),
+                    };
+                    prompts.push(Prompt {
+                        key: key.to_string(),
+                        ts,
+                        project,
+                        calls: 0,
+                        sent: 0,
+                        received: 0,
+                        cache_read: 0,
+                        peak_context: 0,
+                        models: Vec::new(),
+                        accounts: Vec::new(),
+                    });
+                    let at = prompts.len() - 1;
+                    by_key.insert(key.to_string(), at);
+                    at
+                }
+            };
             let prompt = &mut prompts[at];
             let share = entry(&mut prompt.accounts, self.account_for(request, current, &pinned));
             share.calls += 1;
@@ -1569,12 +1616,18 @@ impl Ledger {
                 row.uncertain_calls += 1;
                 row.uncertain_sent += request.sent();
             }
-            let key = request
-                .prompt_key
-                .clone()
-                .filter(|key| !key.is_empty())
-                .unwrap_or_else(|| format!("{}:0", request.session));
-            prompts_seen.entry(account).or_default().insert(key);
+            let fallback;
+            let key: &str = match request.prompt_key.as_deref().filter(|key| !key.is_empty()) {
+                Some(key) => key,
+                None => {
+                    fallback = format!("{}:0", request.session);
+                    &fallback
+                }
+            };
+            let seen = prompts_seen.entry(account).or_default();
+            if !seen.contains(key) {
+                seen.insert(key.to_string());
+            }
         }
         for (account, row) in &mut rows {
             row.prompts = prompts_seen.get(account.as_str()).map_or(0, |keys| keys.len() as u64);
@@ -1639,9 +1692,9 @@ fn general(value: f64) -> String {
 
 /// Spell every character past `~` as `\uXXXX`, the way Python's json does,
 /// so both tools write the same bytes. Only string contents can hold one.
-fn ascii_json(text: &str) -> String {
+fn ascii_json(text: String) -> String {
     if text.bytes().all(|byte| byte < 0x7f) {
-        return text.to_string();
+        return text;
     }
     let mut out = String::with_capacity(text.len());
     let mut units = [0u16; 2];
@@ -1710,7 +1763,7 @@ fn json_document(hours: f64, totals: &[(String, Totals)], prompts: &[Prompt]) ->
         "totals": totals,
         "prompts": prompts,
     });
-    let text = ascii_json(&jsonio::to_pretty(&document));
+    let text = ascii_json(jsonio::to_pretty(&document));
     if hours.is_nan() {
         // JSON has no NaN. The Python tool prints the bare word.
         return text.replacen("\"hours\": null", "\"hours\": NaN", 1);
@@ -2161,8 +2214,8 @@ mod tests {
 
     #[test]
     fn non_ascii_is_escaped_as_python_does() {
-        assert_eq!(ascii_json(r#"{"a":"plain ~"}"#), r#"{"a":"plain ~"}"#);
-        assert_eq!(ascii_json("\"é\u{7f}😀\""), r#""\u00e9\u007f\ud83d\ude00""#);
+        assert_eq!(ascii_json(r#"{"a":"plain ~"}"#.to_string()), r#"{"a":"plain ~"}"#);
+        assert_eq!(ascii_json("\"é\u{7f}😀\"".to_string()), r#""\u00e9\u007f\ud83d\ude00""#);
     }
 
     #[test]
