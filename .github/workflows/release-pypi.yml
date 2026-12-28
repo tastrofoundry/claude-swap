@@ -1,6 +1,7 @@
-# PyPI wheels for the `cswap` project (maturin "bin" wheels: the wheel
-# carries the single Rust binary, so `uv tool install cswap` needs no Rust
-# toolchain). Independent of release-binaries.yml on purpose: neither
+# PyPI wheels for the `cswap-rust` project (maturin "bin" wheels: the wheel
+# carries the single Rust binary, so `uv tool install cswap-rust` needs no
+# Rust toolchain and installs the `cswap` command). Independent of
+# release-binaries.yml on purpose: neither
 # channel can block the other.
 #
 # Triggered by a v* tag. workflow_dispatch runs are dry runs: they build

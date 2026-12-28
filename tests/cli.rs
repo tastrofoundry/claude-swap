@@ -23,7 +23,7 @@ fn version_help_and_usage_errors() {
 fn upgrade_points_at_each_install_channel() {
     let sb = Sandbox::new("linux");
     let out = sb.ok(&["upgrade"]);
-    assert!(out.contains("uv tool upgrade cswap"), "{out}");
+    assert!(out.contains("uv tool upgrade cswap-rust"), "{out}");
     assert!(out.contains("cargo install cswap --force"), "{out}");
 }
 
