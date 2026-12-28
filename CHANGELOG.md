@@ -4,7 +4,7 @@
 
 ## 0.3.0
 
-Tracks [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/tree/v1.9.0) and the nine upstream fixes that followed it, adds the keyboard dashboard, and restores upstream’s auto-switch defaults. This is the first release also distributed as a PyPI wheel (`uv tool install cswap`), a crates.io crate (`cargo install cswap`) and prebuilt GitHub release binaries; see the README install section.
+Tracks [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/tree/v1.9.0) and the nine upstream fixes that followed it, adds the keyboard dashboard, and restores upstream’s auto-switch defaults. This is the first release also distributed as a PyPI wheel (`uv tool install cswap-rust`), a crates.io crate (`cargo install cswap`) and prebuilt GitHub release binaries; see the README install section.
 
 ### Dashboard
 

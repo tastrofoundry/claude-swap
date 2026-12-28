@@ -30,11 +30,12 @@ How these were measured: the `tokens` row is one run of each tool's ledger over 
 With [uv](https://docs.astral.sh/uv/) (no Rust toolchain needed — the wheel carries the prebuilt binary):
 
 ```bash
-uv tool install cswap   # or run it without installing: uvx cswap
-uv tool upgrade cswap   # upgrade later (`cswap upgrade` lists every channel)
+uv tool install cswap-rust   # installs the `cswap` command
+uvx --from cswap-rust cswap  # or run it without installing
+uv tool upgrade cswap-rust   # upgrade later (`cswap upgrade` lists every channel)
 ```
 
-(The `cswap` package goes live on PyPI with the 0.3.0 release.)
+(The `cswap-rust` package goes live on PyPI with the 0.3.0 release.)
 
 With Cargo (Rust 1.89 or newer):
 

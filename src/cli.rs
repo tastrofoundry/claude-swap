@@ -994,7 +994,7 @@ fn run_main(action: &str, target: Option<String>, args: &Args) -> std::result::R
         }
         "upgrade" => {
             println!(
-                "cswap is a single binary with no self-updater. Upgrade it the way you installed it:\n  uv:              uv tool upgrade cswap\n  crates.io:       cargo install cswap --force\n  release binary:  download the new build from the GitHub releases page and replace this file\n  source checkout: git pull && cargo install --path . --force"
+                "cswap is a single binary with no self-updater. Upgrade it the way you installed it:\n  uv:              uv tool upgrade cswap-rust\n  crates.io:       cargo install cswap --force\n  release binary:  download the new build from the GitHub releases page and replace this file\n  source checkout: git pull && cargo install --path . --force"
             );
         }
         "menubar" => {
