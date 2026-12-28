@@ -1,0 +1,656 @@
+//! The application context: paths, stores, settings, and the helpers every
+//! command shares.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::Mutex;
+use std::time::Instant;
+
+use serde_json::Value;
+
+use crate::creds;
+use crate::error::{Error, Result};
+use crate::fsutil;
+use crate::jsonio::{self, Object};
+use crate::keychain;
+use crate::log;
+use crate::paths::{self, DataPaths};
+use crate::platform::Platform;
+use crate::roster::Roster;
+use crate::session;
+use crate::settings::Settings;
+use crate::store::{ActiveCredentials, CredentialStore, CLAUDE_CODE_KEYCHAIN_SERVICE};
+use crate::style;
+use crate::usage_store::{Identities, UsageStore};
+
+/// The account Claude Code is signed in as, per `oauthAccount`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LiveIdentity {
+    pub email: String,
+    pub org_uuid: String,
+    pub account_uuid: String,
+}
+
+/// Key for a remembered ownership verdict: the slot's full identity plus the
+/// credential lineage, so a slot re-created for a different account never
+/// inherits its predecessor's verdicts.
+pub type LineageKey = (String, String, String, String, String, String);
+
+pub struct App {
+    pub platform: Platform,
+    pub paths: DataPaths,
+    pub store: CredentialStore,
+    pub usage: UsageStore,
+    pub settings: Settings,
+    /// Definitive ownership verdicts for credential lineages, learned from
+    /// the identity endpoint. In memory only. Probe failures are never
+    /// cached: a `false` on partial evidence would block a legitimate resync
+    /// for the life of the process.
+    pub verdicts: Mutex<HashMap<LineageKey, bool>>,
+    /// When each quarantined slot's session profile was last looked at for a
+    /// renewed login, and what the look found, keyed by `(slot, email)`. In
+    /// memory only: a dashboard repeats its pass every few seconds, and the
+    /// look reads a Keychain item and a backup.
+    pub session_login_looks: Mutex<HashMap<(String, String), (Instant, bool)>>,
+}
+
+impl App {
+    pub fn new(debug: bool) -> Result<App> {
+        let platform = Platform::detect();
+        let root = paths::backup_root(platform);
+        // Move a legacy ~/.claude-swap-backup to the XDG path on Linux before
+        // anything writes to the new location.
+        if paths::migrate_legacy_backup_dir(&root)? {
+            eprintln!("cswap: migrated data from {} to {}", paths::legacy_backup_root().display(), root.display());
+        }
+        let data = DataPaths::new(root.clone());
+        if root.exists() {
+            log::init(&data.log_file, debug);
+        } else if debug {
+            log::init(&std::env::temp_dir().join("cswap-debug.log"), true);
+        }
+        let settings = Settings::load(&root);
+        style::set_theme(&settings.get_string("ui.theme"));
+        let store = CredentialStore::new(platform, data.clone(), keychain::system_keychain());
+        let usage = UsageStore::new(&data.cache_dir);
+        Ok(App {
+            platform,
+            paths: data,
+            store,
+            usage,
+            settings,
+            verdicts: Mutex::new(HashMap::new()),
+            session_login_looks: Mutex::new(HashMap::new()),
+        })
+    }
+
+    /// Start logging once the data directory exists (first `add`).
+    pub fn ensure_logging(&self) {
+        log::init(&self.paths.log_file, false);
+    }
+
+    pub fn config_path(&self) -> PathBuf {
+        paths::global_config_path()
+    }
+
+    /// Create the data directories, owner-only.
+    pub fn setup_directories(&self) -> Result<()> {
+        for dir in [&self.paths.root, &self.paths.configs_dir, &self.paths.credentials_dir] {
+            fsutil::create_private_dir(dir)?;
+        }
+        self.ensure_logging();
+        Ok(())
+    }
+
+    // -- roster ---------------------------------------------------------------
+
+    pub fn roster(&self) -> Result<Option<Roster>> {
+        Roster::load(&self.paths.sequence_file)
+    }
+
+    pub fn roster_required(&self) -> Result<Roster> {
+        Roster::load_required(&self.paths.sequence_file)
+    }
+
+    pub fn roster_or_empty(&self) -> Result<Roster> {
+        Ok(self.roster()?.unwrap_or_else(Roster::empty))
+    }
+
+    pub fn save_roster(&self, roster: &mut Roster) -> Result<()> {
+        roster.save(&self.paths.sequence_file)
+    }
+
+    /// Load the roster, backfilling org fields for records written before
+    /// organizations were tracked.
+    pub fn roster_migrated(&self) -> Result<Option<Roster>> {
+        let Some(mut roster) = self.roster()? else { return Ok(None) };
+        let needs: Vec<String> = roster
+            .numbers()
+            .into_iter()
+            .filter(|n| roster.account(n).is_some_and(|a| !a.contains_key("organizationUuid")))
+            .collect();
+        if needs.is_empty() {
+            return Ok(Some(roster));
+        }
+        let live = jsonio::read_object_lenient(&self.config_path())
+            .and_then(|c| c.get("oauthAccount").and_then(Value::as_object).cloned());
+        let live_email = live.as_ref().map(|o| jsonio::get_str(o, "emailAddress").to_string()).unwrap_or_default();
+        for num in needs {
+            let email = roster.email(&num);
+            // The live config is authoritative for the active account; the
+            // stored config backup for everyone else.
+            let source = if !live_email.is_empty() && email == live_email {
+                live.clone()
+            } else {
+                serde_json::from_str::<Value>(&self.read_config_backup(&num, &email))
+                    .ok()
+                    .and_then(|v| v.get("oauthAccount").and_then(Value::as_object).cloned())
+            };
+            let (org, name) = source
+                .map(|o| {
+                    (
+                        jsonio::get_str(&o, "organizationUuid").to_string(),
+                        jsonio::get_str(&o, "organizationName").to_string(),
+                    )
+                })
+                .unwrap_or_default();
+            if let Some(rec) = roster.account_mut(&num) {
+                rec.insert("organizationUuid".into(), Value::String(org));
+                rec.insert("organizationName".into(), Value::String(name));
+            }
+        }
+        self.save_roster(&mut roster)?;
+        Ok(Some(roster))
+    }
+
+    pub fn identities(&self, roster: &Roster) -> Identities {
+        roster.numbers().into_iter().map(|n| (n.clone(), (roster.email(&n), roster.org_uuid(&n)))).collect()
+    }
+
+    // -- live identity --------------------------------------------------------
+
+    pub fn identity_from(config: &Object) -> Option<LiveIdentity> {
+        let oauth = config.get("oauthAccount")?.as_object()?;
+        let email = jsonio::get_str(oauth, "emailAddress");
+        if email.is_empty() {
+            return None;
+        }
+        Some(LiveIdentity {
+            email: email.to_string(),
+            org_uuid: jsonio::get_str(oauth, "organizationUuid").to_string(),
+            account_uuid: jsonio::get_str(oauth, "accountUuid").to_string(),
+        })
+    }
+
+    /// `(email, org, account uuid)` from one read of the global config.
+    pub fn live_identity(&self) -> Option<LiveIdentity> {
+        jsonio::read_object_lenient(&self.config_path()).as_ref().and_then(Self::identity_from)
+    }
+
+    /// The default profile's identity, even when this process reads another
+    /// profile through `CLAUDE_CONFIG_DIR`.
+    pub fn default_profile_identity(&self) -> Option<LiveIdentity> {
+        jsonio::read_object_lenient(&paths::default_global_config_path()).as_ref().and_then(Self::identity_from)
+    }
+
+    pub fn live_identity_matches(&self, email: &str, org_uuid: &str) -> bool {
+        self.live_identity().is_some_and(|id| id.email == email && id.org_uuid == org_uuid)
+    }
+
+    /// The slot whose login the live store holds, and the read of the live
+    /// store that decided it (`None` when no read was made).
+    ///
+    /// `label` is the account `.claude.json` names. That label and the live
+    /// login have separate writers: Claude Code can rewrite `oauthAccount` at
+    /// startup from the token that process holds, so another host signed in
+    /// to a different account (Claude Desktop's Code tab) relabels the config
+    /// it shares with the command line while the command line's login stays.
+    /// The login is the account in use, so it decides, in this order:
+    ///
+    /// 1. the account ids the login carries, when they name one slot;
+    /// 2. the stored backup holding the login's lineage: the labelled slot's
+    ///    if it does, else another slot's if exactly one does;
+    /// 3. the label.
+    ///
+    /// A slot the ids rule out is never the answer. The label alone answers
+    /// when the live store cannot be read for certain (a read error, nothing
+    /// stored, or a Keychain failure a fallback file covered), and with
+    /// `CLAUDE_SECURESTORAGE_CONFIG_DIR` set, when Claude Code reads its login
+    /// from another store than this read does.
+    ///
+    /// `cached` picks the backup reads: the display cache for views and the
+    /// engine, fresh reads for a caller that acts on the answer. The answer
+    /// itself licenses no credential write; the checks made under a lock
+    /// before one are separate.
+    pub fn active_slot(
+        &self,
+        roster: &Roster,
+        label: &LiveIdentity,
+        cached: bool,
+    ) -> (Option<String>, Option<ActiveCredentials>) {
+        let label_slot = roster.find_slot(&label.email, &label.org_uuid);
+        if Self::label_decides(roster) {
+            return (label_slot, None);
+        }
+        // The labelled slot's stored login is what a login without ids is
+        // compared with first, so it is read alongside the live one: each
+        // read is a `security` spawn on macOS.
+        let (active, label_backup) = std::thread::scope(|scope| {
+            let backup =
+                label_slot.as_deref().map(|num| scope.spawn(move || self.read_backup_for(roster, num, cached)));
+            let active = self.store.read_active();
+            (active, backup.and_then(|handle| handle.join().ok()))
+        });
+        let slot = self.attribute_live_read(roster, label_slot, &active, cached, label_backup);
+        (slot, Some(active))
+    }
+
+    fn read_backup_for(&self, roster: &Roster, num: &str, cached: bool) -> (String, bool) {
+        let email = roster.email(num);
+        if cached {
+            self.store.read_backup_cached(num, &email)
+        } else {
+            self.store.read_backup_ex(num, &email)
+        }
+    }
+
+    /// No read of the live store can say whose login is in use: there are no
+    /// accounts, or Claude Code reads its login from another store.
+    fn label_decides(roster: &Roster) -> bool {
+        roster.numbers().is_empty()
+            || std::env::var_os("CLAUDE_SECURESTORAGE_CONFIG_DIR").is_some_and(|v| !v.is_empty())
+    }
+
+    /// [`App::active_slot`] for a read of the live store the caller already
+    /// made (a pass that reads every credential concurrently).
+    pub fn slot_of_live_read(
+        &self,
+        roster: &Roster,
+        label: &LiveIdentity,
+        active: &ActiveCredentials,
+        cached: bool,
+    ) -> Option<String> {
+        let label_slot = roster.find_slot(&label.email, &label.org_uuid);
+        if Self::label_decides(roster) {
+            return label_slot;
+        }
+        self.attribute_live_read(roster, label_slot, active, cached, None)
+    }
+
+    /// The decision behind [`App::active_slot`]. `label_backup` is the
+    /// labelled slot's stored login when the caller already read it.
+    fn attribute_live_read(
+        &self,
+        roster: &Roster,
+        label_slot: Option<String>,
+        active: &ActiveCredentials,
+        cached: bool,
+        label_backup: Option<(String, bool)>,
+    ) -> Option<String> {
+        let live = match active.value.as_deref() {
+            Some(live) if !live.is_empty() && !active.keychain_unavailable && !active.degraded => live,
+            _ => return label_slot,
+        };
+        let numbers = roster.numbers();
+        let mut ruled_out: Vec<&String> = Vec::new();
+        if let Some((account, org)) = creds::login_account_ids(live) {
+            if let Some(owner) = roster.slot_for_login_ids(&account, &org) {
+                return Some(owner);
+            }
+            ruled_out = numbers.iter().filter(|n| roster.login_ids_fit(n, &account, &org) == Some(false)).collect();
+        }
+        // An absent or unreadable backup holds nothing.
+        let holds = |(backup, unreadable): (String, bool)| !unreadable && creds::same_lineage(live, &backup);
+        let label_ruled_out = label_slot.as_ref().is_some_and(|l| ruled_out.contains(&l));
+        if let Some(label) = label_slot.as_deref().filter(|_| !label_ruled_out) {
+            if holds(label_backup.unwrap_or_else(|| self.read_backup_for(roster, label, cached))) {
+                return label_slot;
+            }
+        }
+        // Every other candidate at once, for the same reason as above.
+        let others: Vec<&String> =
+            numbers.iter().filter(|n| Some(*n) != label_slot.as_ref() && !ruled_out.contains(n)).collect();
+        let holders: Vec<&String> = std::thread::scope(|scope| {
+            let reads: Vec<_> = others
+                .iter()
+                .map(|num| (*num, scope.spawn(move || self.read_backup_for(roster, num, cached))))
+                .collect();
+            reads.into_iter().filter_map(|(num, read)| holds(read.join().ok()?).then_some(num)).collect()
+        });
+        if holders.len() == 1 {
+            return Some(holders[0].clone());
+        }
+        if label_ruled_out {
+            None
+        } else {
+            label_slot
+        }
+    }
+
+    /// The slot of the live login, if it is managed. Still `None` whenever
+    /// the config names no account, and never a guess from the recorded
+    /// `activeAccountNumber`: an unmanaged live login must not be judged, or
+    /// replaced, as some slot's.
+    pub fn current_slot(&self, roster: &Roster) -> Option<String> {
+        let id = self.live_identity()?;
+        self.active_slot(roster, &id, true).0
+    }
+
+    /// `(email, organizationUuid)` of the slot whose login the live store
+    /// holds, for a caller that pins an account's identity rather than a
+    /// slot number a swap or move could renumber between two reads. Backups
+    /// are read fresh: the answer decides whether a stored login is copied
+    /// into a profile.
+    pub fn live_login_account(&self, label: Option<&LiveIdentity>) -> Option<(String, String)> {
+        let label = label?;
+        let roster = self.roster().ok().flatten()?;
+        let slot = self.active_slot(&roster, label, false).0?;
+        Some((roster.email(&slot), roster.org_uuid(&slot)))
+    }
+
+    /// Whether this slot is the default profile's login while this process
+    /// reads a different profile.
+    pub fn is_default_login_from_another_profile(&self, email: &str, org_uuid: &str) -> bool {
+        if self.config_path() == paths::default_global_config_path() {
+            return false;
+        }
+        self.default_profile_identity().is_some_and(|id| id.email == email && id.org_uuid == org_uuid)
+    }
+
+    // -- config backups -------------------------------------------------------
+
+    pub fn read_config_backup(&self, num: &str, email: &str) -> String {
+        fsutil::read_optional_string(&self.paths.config_backup(num, email)).ok().flatten().unwrap_or_default()
+    }
+
+    pub fn write_config_backup(&self, num: &str, email: &str, config: &str) -> Result<()> {
+        fsutil::create_private_dir(&self.paths.configs_dir)?;
+        // Atomic: a torn backup config is a broken future restore.
+        fsutil::atomic_write_text(&self.paths.config_backup(num, email), config)?;
+        Ok(())
+    }
+
+    pub fn delete_config_backup(&self, num: &str, email: &str) {
+        let _ = std::fs::remove_file(self.paths.config_backup(num, email));
+    }
+
+    /// Whether a slot has both stored credentials and a config backup.
+    pub fn account_is_switchable(&self, roster: &Roster, num: &str) -> bool {
+        let ids = Identities::from([(num.to_owned(), (roster.email(num), roster.org_uuid(num)))]);
+        let entries = self.usage.entries(&ids, &[], crate::timefmt::now_epoch());
+        self.eligible(roster, num, entries.get(num))
+    }
+
+    fn eligible(&self, roster: &Roster, num: &str, entry: Option<&crate::usage_store::UsageEntry>) -> bool {
+        let Some(_) = roster.account(num) else { return false };
+        let email = roster.email(num);
+        // Eligibility only; every activation path re-reads the backup fresh.
+        let (stored, unreadable) = self.store.read_backup_cached(num, &email);
+        if unreadable || stored.is_empty() || !self.paths.config_backup(num, &email).is_file() {
+            return false;
+        }
+        if creds::login_account_ids(&stored)
+            .is_some_and(|(id, org)| roster.login_ids_fit(num, &id, &org) == Some(false))
+        {
+            return false;
+        }
+        !entry.is_some_and(|entry| entry.token_dead(creds::credential_fingerprint(&stored).as_deref()))
+    }
+
+    /// Slots in rotation order that can be switched to and are not disabled.
+    pub fn switchable_numbers(&self, roster: &Roster) -> Vec<String> {
+        let entries = self.usage.entries(&self.identities(roster), &[], crate::timefmt::now_epoch());
+        roster
+            .sequence()
+            .into_iter()
+            .map(|n| n.to_string())
+            .filter(|n| !roster.disabled(n) && self.eligible(roster, n, entries.get(n)))
+            .collect()
+    }
+
+    // -- credential backups (with session invalidation) ------------------------
+
+    /// Write an account's credential backup, and keep its session profile
+    /// honest about it.
+    ///
+    /// A profile seeded from an older login may hold a rotated-out token
+    /// that still passes the local reuse check, so a write that moves the
+    /// backup to a login the profile does not hold invalidates the profile.
+    /// A live session keeps its own copy (pulling credentials out from under
+    /// a running process would be worse) but is marked stale, so the next
+    /// launch that finds it idle re-bootstraps.
+    ///
+    /// A write that keeps the same refresh token (the same bytes, or only a
+    /// new access token) changes nothing for the profile and leaves it
+    /// alone: invalidating there would throw away the generation a running
+    /// claude has since renewed inside its profile, and seed the next launch
+    /// from a spent grant. And when the profile already holds the written
+    /// login, the backup has merely caught up with it.
+    ///
+    /// Past the store write nothing may fail: the write advanced the slot,
+    /// and every caller reads an error here as "the persist failed".
+    pub fn write_account_credentials(&self, num: &str, email: &str, credentials: &str) -> Result<()> {
+        let (previous, unreadable) = self.store.read_backup_ex(num, email);
+        let written = creds::credential_fingerprint(credentials);
+        // An unreadable previous backup counts as changed.
+        let keeps_lineage = !previous.is_empty() && !unreadable && creds::credential_fingerprint(&previous) == written;
+        self.store.write_backup(num, email, credentials)?;
+        if keeps_lineage {
+            return Ok(());
+        }
+        let dir = session::session_dir(&self.paths, num, email);
+        // Strict: when the profile's Keychain item cannot be read, its
+        // plaintext seed may be older than what claude holds, so it does not
+        // count as level with the backup.
+        let profile = dir
+            .is_dir()
+            .then(|| self.store.read_config_dir_credentials(&dir.display().to_string(), true, None).ok())
+            .flatten();
+        if profile.is_some_and(|p| !p.is_empty() && creds::credential_fingerprint(&p) == written) {
+            session::clear_session_stale(&dir);
+            return Ok(());
+        }
+        if !session::quiescent(&dir) {
+            if !session::mark_session_stale(&dir) {
+                log::error(format!(
+                    "Account {num}'s backup credentials changed but its live session profile could \
+                     not be marked stale; it may keep serving the superseded generation once it exits."
+                ));
+            }
+        } else if let Err(e) = session::invalidate_session_credentials(&self.store, &dir) {
+            if session::mark_session_stale(&dir) {
+                log::warn(format!(
+                    "Stored account {num}'s credential but could not invalidate its session profile \
+                     ({e}); marked it stale so the next run re-bootstraps."
+                ));
+            } else {
+                log::error(format!(
+                    "Stored account {num}'s credential but could NOT invalidate its session profile \
+                     OR mark it stale ({e})."
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Delete every stored file for an account: credentials, config backup
+    /// and session profile. Refuses while a session-mode claude is live on
+    /// the slot.
+    pub fn delete_account_files(&self, num: &str, email: &str, action: &str) -> Result<()> {
+        session::ensure_no_live_session(&self.paths, num, email, action)?;
+        self.store.delete_backup(num, email);
+        self.delete_config_backup(num, email);
+        session::delete_session_profile(&self.store, &session::session_dir(&self.paths, num, email));
+        Ok(())
+    }
+
+    // -- guards ---------------------------------------------------------------
+
+    /// Refuse to mutate accounts from inside a `cswap run` session shell:
+    /// `CLAUDE_CONFIG_DIR` points at a session profile there, so "the live
+    /// store" would be the wrong one.
+    pub fn refuse_session_shell(&self) -> Result<()> {
+        let Ok(cfg) = std::env::var("CLAUDE_CONFIG_DIR") else { return Ok(()) };
+        if cfg.is_empty() {
+            return Ok(());
+        }
+        let resolve = |p: &std::path::Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+        let cfg = resolve(std::path::Path::new(&cfg));
+        let sessions = resolve(&self.paths.sessions_dir);
+        if cfg.starts_with(&sessions) {
+            return Err(Error::Switch(
+                "This shell is inside a cswap run session profile (CLAUDE_CONFIG_DIR points at it). \
+                 Mutating accounts here would operate on the wrong live store — unset \
+                 CLAUDE_CONFIG_DIR or run from a normal shell."
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// Refuse to run as root outside a container: files would be created
+    /// root-owned inside the user's home.
+    pub fn refuse_root(&self) -> Result<()> {
+        #[cfg(unix)]
+        {
+            // SAFETY: geteuid has no preconditions.
+            if unsafe { libc::geteuid() } == 0 && !running_in_container() {
+                return Err(Error::Config("Do not run this script as root (unless running in a container)".into()));
+            }
+        }
+        Ok(())
+    }
+
+    // -- capture --------------------------------------------------------------
+
+    /// Refuse to capture bytes a degraded read produced: with the Keychain
+    /// unreadable, the only readable credential is a plaintext fallback that
+    /// may be a superseded generation.
+    fn refuse_degraded_capture(&self) -> Result<Option<String>> {
+        let active: ActiveCredentials = self.store.read_active();
+        if active.degraded {
+            return Err(Error::CredentialRead(
+                "The macOS Keychain is unreadable right now (locked or no GUI session), so the only \
+                 readable credential is a plaintext fallback that may be a superseded generation — \
+                 capturing it would file a spent refresh token against this slot. Retry from a GUI \
+                 terminal."
+                    .into(),
+            ));
+        }
+        Ok(active.value)
+    }
+
+    /// Read the credential of the profile the environment points at, the way
+    /// Claude Code resolves it, so a slot's identity and token come from one
+    /// profile. `Ok(None)` is a read error; `Ok(Some(""))` is "logged out".
+    pub fn read_capture_credentials(&self) -> Result<Option<String>> {
+        let secure_env = std::env::var("CLAUDE_SECURESTORAGE_CONFIG_DIR").ok();
+        let config_dir = std::env::var("CLAUDE_CONFIG_DIR").ok().filter(|v| !v.is_empty());
+        if let Some(secure) = secure_env {
+            // A defined override names the only store Claude Code will read
+            // for this environment; on a miss it sees a logged-out profile.
+            let (dir, service) = if secure.is_empty() {
+                (paths::default_claude_config_home().display().to_string(), Some(CLAUDE_CODE_KEYCHAIN_SERVICE))
+            } else {
+                (secure, None)
+            };
+            return self.store.read_config_dir_credentials(&dir, true, service).map(Some);
+        }
+        let Some(config_dir) = config_dir else {
+            return self.refuse_degraded_capture();
+        };
+        let found = self.store.read_config_dir_credentials(&config_dir, true, None)?;
+        if !found.is_empty() {
+            return Ok(Some(found));
+        }
+        if fsutil::same_directory(std::path::Path::new(&config_dir), &paths::default_claude_config_home()) {
+            return self.refuse_degraded_capture();
+        }
+        // Only this profile's own primaryApiKey, never the default profile's
+        // Keychain item.
+        let key = jsonio::read_object_lenient(&paths::global_config_path())
+            .and_then(|c| c.get("primaryApiKey").and_then(Value::as_str).map(str::to_string))
+            .unwrap_or_default();
+        Ok(Some(key))
+    }
+
+    // -- verdicts -------------------------------------------------------------
+
+    pub fn lineage_key(&self, roster: &Roster, num: &str, email: &str, fingerprint: &str) -> LineageKey {
+        (
+            num.to_string(),
+            email.to_string(),
+            roster.email(num),
+            roster.org_uuid(num),
+            roster.uuid(num),
+            fingerprint.to_string(),
+        )
+    }
+
+    pub fn verdict(&self, key: &LineageKey) -> Option<bool> {
+        self.verdicts.lock().ok()?.get(key).copied()
+    }
+
+    pub fn set_verdict(&self, key: LineageKey, value: bool) {
+        if let Ok(mut map) = self.verdicts.lock() {
+            map.insert(key, value);
+        }
+    }
+
+    /// Whether an identity the API resolved is this slot's account.
+    /// `Some(true)`: same account. `Some(false)`: definitively another.
+    /// `None`: unverifiable, to be treated like a failed lookup.
+    pub fn resolved_matches_slot(&self, roster: &Roster, num: &str, resolved: &crate::oauth::Identity) -> Option<bool> {
+        let own_uuid = roster.uuid(num);
+        let own_org = roster.org_uuid(num);
+        let own_email = roster.email(num);
+        let r_uuid = resolved.uuid.trim();
+        let r_org = resolved.organization_uuid.as_deref();
+        if !r_uuid.is_empty() && !own_uuid.is_empty() {
+            // The uuid is globally unique; the org only corroborates.
+            return Some(
+                r_uuid == own_uuid
+                    && (r_org.is_none_or(str::is_empty) || own_org.is_empty() || r_org == Some(own_org.as_str())),
+            );
+        }
+        // The slot predates uuid tracking. Email alone cannot affirm
+        // ownership: the same address legitimately exists across personal
+        // and org accounts.
+        match (resolved.email.as_deref(), r_org) {
+            (Some(email), Some(org)) if email == own_email => Some(org == own_org),
+            (Some(email), None) if email == own_email => None,
+            (Some(_), Some(_)) => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The fingerprint of a credential, or "" when it has none.
+    pub fn fp(credentials: &str) -> String {
+        creds::credential_fingerprint(credentials).unwrap_or_default()
+    }
+}
+
+/// Whether this process runs inside a container.
+pub fn running_in_container() -> bool {
+    let env_set = |k: &str| std::env::var(k).is_ok_and(|v| !v.is_empty());
+    if env_set("CONTAINER") || env_set("container") {
+        return true;
+    }
+    if cfg!(windows) {
+        return false;
+    }
+    if std::path::Path::new("/.dockerenv").exists() {
+        return true;
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/1/cgroup") {
+        if ["docker", "lxc", "containerd", "kubepods"].iter().any(|k| text.contains(k)) {
+            return true;
+        }
+    }
+    if let Ok(text) = std::fs::read_to_string("/proc/self/mountinfo") {
+        if ["docker", "overlay"].iter().any(|k| text.contains(k)) {
+            return true;
+        }
+    }
+    false
+}
