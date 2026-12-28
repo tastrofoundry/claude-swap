@@ -1920,6 +1920,14 @@ mod tests {
         fs::write(path, lines(records)).unwrap();
     }
 
+    /// Make `path` look older than files written after it, whatever the
+    /// filesystem's timestamp granularity: scan order is by mtime, and two
+    /// files written back to back can share one timestamp on Linux.
+    fn backdate(path: &Path, seconds: u64) {
+        let at = std::time::SystemTime::now() - std::time::Duration::from_secs(seconds);
+        fs::File::options().write(true).open(path).unwrap().set_modified(at).unwrap();
+    }
+
     fn append(path: &Path, text: &str) {
         use std::io::Write;
         fs::OpenOptions::new().append(true).open(path).unwrap().write_all(text.as_bytes()).unwrap();
@@ -2518,6 +2526,8 @@ mod tests {
         );
         // A resumed session's file copies the response, id included.
         write(&env.project.join("resumed.jsonl"), &[user(BASE, "a"), reply(BASE + 1.0, "m1", [10, 0, 0, 5])]);
+        // The original is the older file, so it is read first and counts m1.
+        backdate(&env.project.join("s.jsonl"), 2);
         let ledger = env.ledger();
         let prompts = ledger.prompts(0.0, None, &nobody());
         assert_eq!(prompts.len(), 1);
@@ -2794,6 +2804,7 @@ mod tests {
         fs::create_dir_all(&other).unwrap();
         write(&env.project.join("s.jsonl"), &[user(BASE + 100.0, "a"), reply(BASE + 101.0, "m1", [1, 0, 0, 1])]);
         write(&other.join("s.jsonl"), &[user(BASE + 200.0, "b"), reply(BASE + 201.0, "m2", [2, 0, 0, 2])]);
+        backdate(&env.project.join("s.jsonl"), 2);
         let prompts = env.ledger().prompts(0.0, None, &nobody());
         // Keys are numbered per file but named per session, so the second
         // file's first prompt takes over the first one's entry.
