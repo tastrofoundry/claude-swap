@@ -27,15 +27,33 @@ How these were measured: the `tokens` row is one run of each tool's ledger over 
 
 ## Install
 
+With [uv](https://docs.astral.sh/uv/) (no Rust toolchain needed — the wheel carries the prebuilt binary):
+
 ```bash
+uv tool install cswap   # or run it without installing: uvx cswap
+uv tool upgrade cswap   # upgrade later (`cswap upgrade` lists every channel)
+```
+
+(The `cswap` package goes live on PyPI with the 0.3.0 release.)
+
+With Cargo (Rust 1.89 or newer):
+
+```bash
+cargo install cswap     # from crates.io, from 0.3.0 onward
+
+# or from a source checkout:
 git clone https://github.com/tastrofoundry/claude-swap.git
 cd claude-swap
 cargo install --path .
 ```
 
-Requires Rust 1.89 or newer, and Claude Code installed and logged in. macOS and Linux are supported; Windows is untested (see [Status](#status)).
+Or take a prebuilt binary from the [GitHub releases page](https://github.com/tastrofoundry/claude-swap/releases): each release carries `cswap-vX.Y.Z-<target>.tar.gz` for macOS (Apple Silicon and Intel) and Linux (x86_64 and arm64), with a `.sha256` checksum beside it. Unpack it, check the checksum (`shasum -a 256 -c <file>.sha256`), and put the `cswap` file somewhere on your `PATH`.
 
-If you already use claude-swap, both tools install a `cswap` command. Whichever comes first on your `PATH` wins; they can be used interchangeably on the same data.
+On macOS, a binary downloaded in a browser arrives quarantined, and Gatekeeper will refuse to run it. Clear the flag after unpacking: `xattr -d com.apple.quarantine /path/to/cswap`. The uv and Cargo installs don't need this — nothing they write carries the quarantine flag.
+
+Every channel above installs exactly one command: `cswap`. The Python original (PyPI: `claude-swap`) installs a `claude-swap` command plus a `cswap` alias for the same program — there is no `claude-swap` command from this fork. If both tools are installed, whichever `cswap` comes first on your `PATH` wins (`which cswap` shows which); they share the same data and can be used interchangeably.
+
+Requires Claude Code installed and logged in. macOS and Linux are supported; Windows is untested (see [Status](#status)).
 
 ## Usage
 
@@ -251,7 +269,7 @@ Different in this port:
 | `cswap desktop` | macOS only; the Windows half is not ported |
 | Interactive dashboard | Built-in keyboard dashboard on macOS and Linux with its own controls. Bare `cswap` starts from cached data. |
 | macOS menu bar app | not ported |
-| `cswap upgrade` | not ported (reinstall to upgrade) |
+| `cswap upgrade` | prints the upgrade command for each install channel; no self-update |
 | Setup-token usage via probe requests (`usage.headerProbe`, `usage.fableProbe`) | not ported; setup-token accounts show `usage unavailable`. Readings the Python tool cached this way are still understood |
 | History kept by a session profile from before sharing existed | left where it is with a notice, rather than merged into `~/.claude` |
 | Terminal theme | `ui.theme auto` uses the dark palette instead of probing the terminal background |

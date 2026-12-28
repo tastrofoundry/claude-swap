@@ -20,6 +20,14 @@ fn version_help_and_usage_errors() {
 }
 
 #[test]
+fn upgrade_points_at_each_install_channel() {
+    let sb = Sandbox::new("linux");
+    let out = sb.ok(&["upgrade"]);
+    assert!(out.contains("uv tool upgrade cswap"), "{out}");
+    assert!(out.contains("cargo install cswap --force"), "{out}");
+}
+
+#[test]
 fn nothing_managed_yet() {
     let sb = Sandbox::new("linux");
     assert_eq!(sb.json(&["list", "--json"]), json!({"schemaVersion": 1, "activeAccountNumber": null, "accounts": []}));
