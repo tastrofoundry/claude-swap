@@ -1,0 +1,95 @@
+# GitHub release binaries: one tarball + .sha256 per platform.
+#
+# Triggered by a v* tag. workflow_dispatch runs are dry runs: they build
+# and upload workflow artifacts only — assets reach a GitHub release solely
+# from a tag ref, and the tag must match the Cargo.toml version.
+#
+# Each matrix leg attaches its own assets, so no leg waits for another.
+# That matters on this repo, where macos-latest jobs have historically never
+# been assigned a runner: the Linux assets publish without them, and a
+# maintainer can attach a locally built macOS asset to the same release
+# whenever they like:
+#
+#   rustup target add aarch64-apple-darwin
+#   cargo build --release --locked --target aarch64-apple-darwin
+#   tar -czf cswap-vX.Y.Z-aarch64-apple-darwin.tar.gz \
+#     -C target/aarch64-apple-darwin/release cswap
+#   shasum -a 256 cswap-vX.Y.Z-aarch64-apple-darwin.tar.gz \
+#     > cswap-vX.Y.Z-aarch64-apple-darwin.tar.gz.sha256
+#   gh release upload vX.Y.Z cswap-vX.Y.Z-aarch64-apple-darwin.tar.gz* --clobber
+#
+# (Same again with x86_64-apple-darwin for Intel Macs.)
+
+name: Release binaries
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build:
+    name: build (${{ matrix.target }})
+    runs-on: ${{ matrix.os }}
+    permissions:
+      contents: write # only exercised by the tag-gated attach step below
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: aarch64-apple-darwin
+            os: macos-latest
+          - target: x86_64-apple-darwin
+            os: macos-latest
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check the tag matches Cargo.toml
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          if [ "v$VERSION" != "$GITHUB_REF_NAME" ]; then
+            echo "tag $GITHUB_REF_NAME does not match Cargo.toml version $VERSION" >&2
+            exit 1
+          fi
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+      - uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.target }}
+      - run: cargo build --release --locked --target ${{ matrix.target }}
+      - name: Package tarball and checksum
+        run: |
+          VERSION=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          ASSET="cswap-v${VERSION}-${{ matrix.target }}"
+          mkdir -p dist
+          tar -czf "dist/${ASSET}.tar.gz" -C "target/${{ matrix.target }}/release" cswap
+          cd dist
+          (sha256sum "${ASSET}.tar.gz" || shasum -a 256 "${ASSET}.tar.gz") > "${ASSET}.tar.gz.sha256"
+          cat "${ASSET}.tar.gz.sha256"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: release-${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+      - name: Attach to the GitHub release (tags only)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1 \
+            || gh release create "$GITHUB_REF_NAME" \
+                 --title "cswap $GITHUB_REF_NAME" \
+                 --notes "See CHANGELOG.md for what changed in this release." \
+            || true
+          gh release upload "$GITHUB_REF_NAME" dist/* --clobber

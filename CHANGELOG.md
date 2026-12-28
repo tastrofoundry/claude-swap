@@ -2,13 +2,17 @@
 
 ## Unreleased
 
-- Matched the Python dashboard’s colours, spacing, bold aliases and usage indicators. Added weekly pace warnings, local reset clocks, plan and login details, model limits and an Auto view ordered by headroom.
+## 0.3.0
 
+Tracks [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/tree/v1.9.0) and the nine upstream fixes that followed it, adds the keyboard dashboard, and restores upstream’s auto-switch defaults. This is the first release also distributed as a PyPI wheel (`uv tool install cswap`), a crates.io crate (`cargo install cswap`) and prebuilt GitHub release binaries; see the README install section.
+
+### Dashboard
+
+- Matched the Python dashboard’s colours, spacing, bold aliases and usage indicators. Added weekly pace warnings, local reset clocks, plan and login details, model limits and an Auto view ordered by headroom.
 - Bare `cswap` and `tui` open the account overview and action menu. Choose Auto-switch view (`g`) for a dry-run, then press `l` and confirm to go live. Esc stops Auto and returns to the menu. The active account expands in place with usage bars and reset times. Watch shows all cards and Auto shows recent decisions. Theme offers a session-only ASCII animation. Added switch confirmation and a read-only `--cached` view.
-- Restored the upstream defaults of 90%, `best` and account-wide limits. Log monitoring and additional near-limit polling now require explicit settings. Existing settings remain in effect.
 - On Unix the idle dashboard and auto loop sleep until input, a signal or the next scheduled check. The dashboard redraws only changed rows.
 
-Updates for [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/tree/v1.9.0)
+### From claude-swap 1.9.0
 
 - Added API-key session launches, `tui --auto`, `watch --auto`, `--no-mouse`, and `on` and `off` for boolean settings.
 - Added a handoff to the optional upstream pin proxy for Remote Control.
@@ -16,6 +20,31 @@ Updates for [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/tree/v1.
 - Automatic switching accepts held usage readings, respects exhausted accounts’ poll intervals, and skips rejected logins or unreadable session records.
 - Preserved newer backups and damaged profile configs. Added checks for slot moves, removals, conflicting placeholder addresses, stale locks and interrupted migrations.
 - Adopted the upstream development branch’s `.auto-live.lock` to coordinate live engines.
+
+### Post-1.9.0 upstream fixes
+
+- `add` chooses and verifies its slot at write time under the lock: a slot that changed while the question was asked is refused, as is an account list removed meanwhile, and the live login’s drift is re-checked under the lock.
+- Directory mappings match under other capitals or Unicode form when they name the same directory on disk.
+- A spend percentage ends compact account rows and stands in for “usage unknown” among auto-switch candidates.
+- A renewed login without account ids is attributed by its sign-in stamp to its own slot, for the active-slot decision and the switch verdict alike.
+- One live auto engine per machine: standby is announced once, promotion is reported, and the loop banner says `(standby)`.
+- A refresh reply keeps its new tokens when another field is missing or malformed. `cswap run` stops when a set-aside login cannot be read.
+- Auto-switch identity-checks a renewed token also when it could only be set aside; quarantine names both logins and holds when the set-aside token is adopted.
+- A refreshed login that cannot be saved is not lost: `stash-write-failed` is its own error kind end to end, the gate makes a last set-aside attempt, and a session profile holding the spent grant is marked stale.
+
+### Changed defaults
+
+Unset `autoswitch.*` keys now take upstream 1.9.0’s values, reversing this port’s 0.2.0 choices: switch threshold 99.9% → 90%, strategy `weekly-first` → `best`, per-model limits (all) → account-wide only, limit watch on → off, and near-limit polling (60 s) → off. Settings files that set these keys keep their values; nothing already configured changes. To keep the 0.2.0 behaviour, set `autoswitch.threshold 99.9`, `autoswitch.strategy weekly-first`, `autoswitch.model all`, `autoswitch.limitWatch true` and `autoswitch.nearLimitIntervalSeconds 60`.
+
+### Performance
+
+- The token ledger scan (`cswap tokens`) makes fewer per-record allocations: timestamps are read in place, prompt and path lookups borrow instead of cloning, and hex keys are written into one buffer. On the new `benches/` fixture (60 transcripts × 100 prompts) a cold scan measures about 5% faster, with byte-identical output and ledger; incremental scans and the `--cached` surfaces are unchanged.
+
+### Known gaps
+
+- Not ported: the macOS menu bar app, `cswap desktop` on Windows, and setup-token usage probes (setup-token accounts show “usage unavailable”). `cswap upgrade` prints per-install-method upgrade commands rather than updating in place.
+- Windows is untested, and Linux is verified in CI only — it has not been run by hand against real accounts there.
+- Usage fetches and token refreshes have run against the test mock, not the real API, and `cswap desktop` has never started the real app. See “Status” in the README.
 
 ## 0.2.0
 

@@ -1,15 +1,17 @@
 [package]
 name = "cswap"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 rust-version = "1.89"
 description = "Fast multi-account switcher for Claude Code: a single-binary Rust port of claude-swap"
 license = "MIT"
 readme = "README.md"
+homepage = "https://github.com/tastrofoundry/claude-swap"
+documentation = "https://github.com/tastrofoundry/claude-swap#readme"
 repository = "https://github.com/tastrofoundry/claude-swap"
 keywords = ["claude", "claude-code", "cli", "account-switcher"]
 categories = ["command-line-utilities"]
-exclude = ["/.github"]
+exclude = ["/.github", "/.context", "/benches"]
 
 [[bin]]
 name = "cswap"

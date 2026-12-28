@@ -1,0 +1,34 @@
+# PyPI packaging for the `cswap` wheels: maturin ships the single Rust
+# binary (no Python code), so `uv tool install cswap` / `uvx cswap` work
+# without a Rust toolchain. The version comes from Cargo.toml (dynamic),
+# keeping Cargo, the wheel and `cswap --version` in sync from one source.
+[build-system]
+requires = ["maturin>=1.7,<2.0"]
+build-backend = "maturin"
+
+[project]
+name = "cswap"
+dynamic = ["version"]
+description = "Fast multi-account switcher for Claude Code: a single-binary Rust port of claude-swap"
+readme = "README.md"
+requires-python = ">=3.8"
+license = { text = "MIT" }
+keywords = ["claude", "claude-code", "cli", "account-switcher"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Environment :: Console",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: MacOS",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Rust",
+    "Topic :: Utilities",
+]
+
+[project.urls]
+Homepage = "https://github.com/tastrofoundry/claude-swap"
+Repository = "https://github.com/tastrofoundry/claude-swap"
+Issues = "https://github.com/tastrofoundry/claude-swap/issues"
+
+[tool.maturin]
+bindings = "bin"
