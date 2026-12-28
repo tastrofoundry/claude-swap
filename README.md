@@ -275,7 +275,7 @@ The compatibility checks use a temporary home and synthetic accounts.
 - Verified by hand on macOS against a real 12-account claude-swap setup: reading the Keychain and all state files (`list --cached`, `status --cached`, with the data directory unchanged afterwards), and a write/read/delete round trip through the real Keychain.
 - **Not yet exercised against the real API:** usage fetches and token refreshes have only run against the mock. The request shapes follow claude-swap's, and a rejected or failed refresh is designed to leave stored logins untouched, but treat the first live runs as a trial: start with `cswap list --cached`, then `cswap list`.
 - **`cswap desktop` has never started the real app.** Its tests use stand-ins for the process list and the launcher. It is experimental upstream too: it relies on a switch Anthropic does not document for Claude Desktop.
-- **Linux has not been built yet.** The Linux storage paths are covered by the test suite (which runs them on macOS), and a CI workflow for Linux and macOS is included, but it has not had a successful run.
+- **Linux is verified in CI only.** The suite builds and passes on Ubuntu in CI, and it exercises the Linux storage paths on macOS through a test seam, but cswap has not been run by hand against real accounts on Linux.
 - Windows is untested: session mode and file locking there need work, and `cswap desktop` is macOS only.
 
 ## Development
