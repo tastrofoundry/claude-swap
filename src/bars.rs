@@ -45,9 +45,11 @@ const FALLBACK_COLUMNS: usize = 100;
 /// The columns of a row's figure (` 45%`).
 const FIGURE_WIDTH: usize = 4;
 
-const BAR_FILLED: &str = "━";
-const BAR_HALF: &str = "╸";
-const BAR_EMPTY: &str = "─";
+// Fill and track differ in shape, not just stroke weight or colour, so a
+// bar reads correctly on light and dark backgrounds and without colour.
+const BAR_FILLED: &str = "█";
+const BAR_HALF: &str = "▌";
+const BAR_EMPTY: &str = "░";
 const BAR_TICK: &str = "┃";
 
 const FIVE_HOUR_LABEL: &str = "5h";
@@ -1308,7 +1310,7 @@ mod tests {
     #[test]
     fn cell_widths() {
         assert_eq!(cell_width("~/work/app"), 10);
-        assert_eq!(cell_width("━╸─┃├└●·"), 8);
+        assert_eq!(cell_width("█▌░┃├└●·"), 8);
         assert_eq!(cell_width("日本語"), 6);
         assert_eq!(cell_width("ｆｕｌｌ"), 8);
         assert_eq!(cell_width("한글"), 4);
@@ -1326,10 +1328,10 @@ mod tests {
 
     #[test]
     fn bar_fill_half_cell_and_tick() {
-        assert_eq!(bar_cells(Some(25.0), 10, false, None, &DARK).plain(), "━━╸───────");
-        assert_eq!(bar_cells(Some(140.0), 6, false, None, &DARK).plain(), "━━━━━━");
-        assert_eq!(bar_cells(Some(-3.0), 4, false, None, &DARK).plain(), "────");
-        assert_eq!(bar_cells(Some(24.9), 10, false, None, &DARK).plain(), "━━────────");
+        assert_eq!(bar_cells(Some(25.0), 10, false, None, &DARK).plain(), "██▌░░░░░░░");
+        assert_eq!(bar_cells(Some(140.0), 6, false, None, &DARK).plain(), "██████");
+        assert_eq!(bar_cells(Some(-3.0), 4, false, None, &DARK).plain(), "░░░░");
+        assert_eq!(bar_cells(Some(24.9), 10, false, None, &DARK).plain(), "██░░░░░░░░");
         // Every cell is its own span.
         assert_eq!(bar_cells(Some(10.0), 20, false, Some(90.0), &DARK).0.len(), 20);
         assert_eq!(tick_at(10.0, 20, 90.0), Some(18));
@@ -1341,7 +1343,7 @@ mod tests {
         assert_eq!(tick_at(0.0, 10, 100.0), Some(9));
         assert_eq!(tick_at(0.0, 10, 0.0), Some(0));
         // The tick wins over the fill.
-        assert_eq!(bar_cells(Some(100.0), 4, false, Some(50.0), &DARK).plain(), "━━┃━");
+        assert_eq!(bar_cells(Some(100.0), 4, false, Some(50.0), &DARK).plain(), "██┃█");
     }
 
     #[test]
@@ -1349,17 +1351,44 @@ mod tests {
         let ok = Style::fg(DARK.ok);
         let cell = |glyph: &str, style: Style| (glyph.to_string(), style);
         let fresh = bar_cells(Some(50.0), 4, false, Some(75.0), &DARK);
-        assert_eq!(fresh.0, [cell("━", ok), cell("━", ok), cell("─", DARK.track.into()), cell("┃", DARK.warn.into())]);
+        assert_eq!(fresh.0, [cell("█", ok), cell("█", ok), cell("░", DARK.track.into()), cell("┃", DARK.warn.into())]);
         // A stale reading dims its fill, and neither the track nor the tick.
         let stale = bar_cells(Some(62.5), 4, true, Some(75.0), &DARK);
         assert_eq!(
             stale.0,
-            [cell("━", ok.dimmed()), cell("━", ok.dimmed()), cell("╸", ok.dimmed()), cell("┃", DARK.warn.into())]
+            [cell("█", ok.dimmed()), cell("█", ok.dimmed()), cell("▌", ok.dimmed()), cell("┃", DARK.warn.into())]
         );
-        assert_eq!(bar_cells(Some(70.0), 1, false, None, &DARK).0, [cell("╸", DARK.warn.into())]);
-        assert_eq!(bar_cells(Some(100.0), 1, false, None, &LIGHT).0, [cell("━", LIGHT.crit.into())]);
+        assert_eq!(bar_cells(Some(70.0), 1, false, None, &DARK).0, [cell("▌", DARK.warn.into())]);
+        assert_eq!(bar_cells(Some(100.0), 1, false, None, &LIGHT).0, [cell("█", LIGHT.crit.into())]);
         // No figure: one span of track, and no tick.
-        assert_eq!(bar_cells(None, 6, true, Some(90.0), &DARK), Text::styled("──────", DARK.track));
+        assert_eq!(bar_cells(None, 6, true, Some(90.0), &DARK), Text::styled("░░░░░░", DARK.track));
+    }
+
+    #[test]
+    fn bar_fill_reads_by_shape_without_colour() {
+        // Fill and track must stay apart in the plain text alone, on every
+        // palette: a light terminal under the dark palette (the `auto`
+        // default) and `NO_COLOR` output have only the shapes to go by.
+        let extent = |plain: &str| {
+            plain
+                .chars()
+                .map(|c| match c {
+                    '█' => 1.0,
+                    '▌' => 0.5,
+                    _ => 0.0,
+                })
+                .sum::<f64>()
+        };
+        for pal in [&DARK, &LIGHT, &BASIC] {
+            for pct in [0.0, 3.0, 39.0, 74.0, 99.0, 100.0] {
+                let plain = bar_cells(Some(pct), 30, false, None, pal).plain();
+                assert!((extent(&plain) - pct / 100.0 * 30.0).abs() <= 0.5, "{pct}%: {plain}");
+            }
+            assert_eq!(bar_cells(Some(0.0), 30, false, None, pal).plain(), "░".repeat(30));
+            assert_eq!(bar_cells(Some(100.0), 30, false, None, pal).plain(), "█".repeat(30));
+            assert_eq!(NO_COLOR.encode(&bar_cells(Some(0.0), 4, false, None, pal)), "░░░░");
+            assert_eq!(NO_COLOR.encode(&bar_cells(Some(100.0), 4, false, None, pal)), "████");
+        }
     }
 
     #[test]
@@ -1464,10 +1493,10 @@ mod tests {
         let basic = Ink { colors: true, depth: Depth::Standard };
         // One escape pair per span: attributes, then foreground, then background.
         let stale_fill = bar_cells(Some(50.0), 2, true, None, &DARK);
-        assert_eq!(TRUECOLOR.encode(&stale_fill), "\x1b[2;38;2;135;175;135m━\x1b[0m\x1b[38;2;58;58;58m─\x1b[0m");
-        assert_eq!(basic.encode(&bar_cells(Some(100.0), 1, false, None, &BASIC)), "\x1b[31m━\x1b[0m");
-        assert_eq!(basic.encode(&bar_cells(Some(60.0), 2, false, None, &BASIC)), "\x1b[32m━\x1b[0m\x1b[90m─\x1b[0m");
-        assert_eq!(basic.encode(&Text::styled("━", BASIC.ok)), "\x1b[32m━\x1b[0m");
+        assert_eq!(TRUECOLOR.encode(&stale_fill), "\x1b[2;38;2;135;175;135m█\x1b[0m\x1b[38;2;58;58;58m░\x1b[0m");
+        assert_eq!(basic.encode(&bar_cells(Some(100.0), 1, false, None, &BASIC)), "\x1b[31m█\x1b[0m");
+        assert_eq!(basic.encode(&bar_cells(Some(60.0), 2, false, None, &BASIC)), "\x1b[32m█\x1b[0m\x1b[90m░\x1b[0m");
+        assert_eq!(basic.encode(&Text::styled("█", BASIC.ok)), "\x1b[32m█\x1b[0m");
         let glyphs = tree(vec![Text::default(), Text::styled("x", Style::BOLD)]);
         assert_eq!(TRUECOLOR.encode(&glyphs[0]), "\x1b[2m├\x1b[0m ");
         assert_eq!(TRUECOLOR.encode(&glyphs[1]), "\x1b[2m└\x1b[0m \x1b[1mx\x1b[0m");
@@ -1492,9 +1521,9 @@ mod tests {
         let cell = |code: &str, glyph: &str, n: usize| format!("\x1b[{code}m{glyph}\x1b[0m").repeat(n);
         let expected = [
             "\x1b[2m├\x1b[0m \x1b[38;2;138;138;138m5h: \x1b[0m".to_string(),
-            cell("38;2;135;175;135", "━", 4),
-            cell("38;2;135;175;135", "╸", 1),
-            cell("38;2;58;58;58", "─", 4),
+            cell("38;2;135;175;135", "█", 4),
+            cell("38;2;135;175;135", "▌", 1),
+            cell("38;2;58;58;58", "░", 4),
             cell("38;2;215;175;95", "┃", 1),
             " \x1b[38;2;135;175;135m 45%\x1b[0m".to_string(),
             "\x1b[38;2;138;138;138m   resets 20:39         \x1b[0m".to_string(),
@@ -1719,10 +1748,10 @@ mod tests {
         assert_eq!(
             plain(l.measured_lines(&first)),
             [
-                "├ $$:    ━━━╸───────────────────────┃──  12%   resets Jan 1 00:00   $12.34 / $100.00",
-                "├ 5h:    ━━━━━━━━━━━━━╸─────────────┃──  45%   resets 20:39         in 1h 59m",
-                "├ 7d:    ━━━━━━━━━━━━━━━━━━╸────────┃──  62%   resets Dec 20 22:20  in 2d 23h  (ahead of pace)",
-                "├ Fable: ━━━━━━━━━━━━━━━━━━━━━━━━━━━┃━━ 100%   resets Dec 20 22:20  in 2d 23h  (!) · 6m ago",
+                "├ $$:    ███▌░░░░░░░░░░░░░░░░░░░░░░░┃░░  12%   resets Jan 1 00:00   $12.34 / $100.00",
+                "├ 5h:    █████████████▌░░░░░░░░░░░░░┃░░  45%   resets 20:39         in 1h 59m",
+                "├ 7d:    ██████████████████▌░░░░░░░░┃░░  62%   resets Dec 20 22:20  in 2d 23h  (ahead of pace)",
+                "├ Fable: ███████████████████████████┃██ 100%   resets Dec 20 22:20  in 2d 23h  (!) · 6m ago",
                 "└ login:                                      expires Dec 22 03:00  in 4d 12h",
             ]
         );
@@ -1730,8 +1759,8 @@ mod tests {
             plain(l.measured_lines(&second)),
             [
                 "last read 2h ago (http-429)",
-                "├ 5h:    ──────────────────────────────    ?   reset  Dec 17 03:20",
-                "└ 7d:    ━━━━━━╸────────────────────┃──  22%   resets Dec 20 22:20  in 2d 23h",
+                "├ 5h:    ░░░░░░░░░░░░░░░░░░░░░░░░░░░░░░    ?   reset  Dec 17 03:20",
+                "└ 7d:    ██████▌░░░░░░░░░░░░░░░░░░░░┃░░  22%   resets Dec 20 22:20  in 2d 23h",
             ]
         );
         // Nothing reaches past the window.
@@ -1753,8 +1782,8 @@ mod tests {
             lines.iter().map(|line| tick(line)).collect::<Vec<_>>(),
             [Some(12), Some(12), Some(14), Some(14), None]
         );
-        assert_eq!(lines[1], "├ 5h:    ━━━━━━╸─────┃──  45%   resets 20:39         in 1h 59m");
-        assert!(lines[2].starts_with("├ 7d:    ━━━━━━━━━─────┃  62%   resets "), "{}", lines[2]);
+        assert_eq!(lines[1], "├ 5h:    ██████▌░░░░░┃░░  45%   resets 20:39         in 1h 59m");
+        assert!(lines[2].starts_with("├ 7d:    █████████░░░░░┃  62%   resets "), "{}", lines[2]);
         assert!(lines.iter().all(|line| l.indent + cell_width(line) <= l.columns));
         assert_eq!(l.switch_line("probe"), 95.0);
         let own = l.for_account(Some(60.0));
@@ -1769,7 +1798,7 @@ mod tests {
         let l = fitted(layout(110, 5, 0, 0), &block);
         let lines = l.entry_lines(&block, "1", NOW);
         assert_eq!(lines.len(), 1);
-        assert!(lines[0].starts_with(&format!("└ 5h: {}    ?   reset  ", "─".repeat(30))), "{}", lines[0]);
+        assert!(lines[0].starts_with(&format!("└ 5h: {}    ?   reset  ", "░".repeat(30))), "{}", lines[0]);
     }
 
     #[test]
@@ -1781,7 +1810,7 @@ mod tests {
         let lines = l(&failed).entry_lines(&failed, "1", NOW);
         assert_eq!(lines[0], "\x1b[38;2;215;175;95mlast read 2d ago (http-429)\x1b[0m");
         // Its bars are dimmed: nothing below reads as current.
-        assert!(lines[1].contains("\x1b[2;38;2;135;175;135m━\x1b[0m"), "{}", lines[1]);
+        assert!(lines[1].contains("\x1b[2;38;2;135;175;135m█\x1b[0m"), "{}", lines[1]);
         // A reading only waiting for its next poll says so at the end, dimly.
         let waiting = measured(five_and_seven(), 240.0);
         let lines = l(&waiting).entry_lines(&waiting, "1", NOW);

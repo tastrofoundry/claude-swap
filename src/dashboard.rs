@@ -644,6 +644,42 @@ mod tests {
     }
 
     #[test]
+    fn watch_bars_read_at_the_extremes() {
+        // The `watching all accounts` cards draw through the same bar
+        // helper: with styling stripped, an empty window shows no fill and
+        // a full one fills its bar (bar the auto-switch tick's cell).
+        let mut v = view(Mode::Watch);
+        v.rows[0]["usage"] = json!({"fiveHour": {"pct": 0.0}, "sevenDay": {"pct": 39.0}});
+        v.rows[1]["usage"] = json!({"fiveHour": {"pct": 100.0}, "sevenDay": {"pct": 99.0}});
+        let frame: Vec<String> = v.render((100, 30)).iter().map(|s| fit(s, usize::MAX)).collect();
+        assert!(frame.iter().any(|s| s.contains("watching all accounts")), "{frame:?}");
+        let extent = |figure: &str| -> (f64, usize) {
+            let line = frame
+                .iter()
+                .find(|s| s.contains(figure) && s.chars().any(|c| "█▌░".contains(c)))
+                .unwrap_or_else(|| panic!("no bar row with {figure} in {frame:?}"));
+            let cells: Vec<char> = line.chars().filter(|c| "█▌░┃".contains(*c)).collect();
+            (
+                cells
+                    .iter()
+                    .map(|c| match c {
+                        '█' => 1.0,
+                        '▌' => 0.5,
+                        _ => 0.0,
+                    })
+                    .sum(),
+                cells.len(),
+            )
+        };
+        let (zero, width) = extent("  0%");
+        assert_eq!(zero, 0.0, "{frame:?}");
+        let (part, _) = extent(" 39%");
+        assert!((part - 39.0 / 100.0 * width as f64).abs() <= 0.5, "{frame:?}");
+        let (full, _) = extent("100%");
+        assert_eq!(full, width as f64 - 1.0, "{frame:?}");
+    }
+
+    #[test]
     fn cards_show_missing_values_as_unknown() {
         let mut v = view(Mode::Watch);
         v.rows[0]["usage"]["fiveHour"]["pct"] = Value::Null;
