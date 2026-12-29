@@ -255,7 +255,7 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
     }
 
     log::info(format!("Refresh starting for account {num} ({}).", fp19(&consumed_fp)));
-    let mut outcome = oauth::refresh(&refresh_input, oauth::GATE_REFRESH_TIMEOUT);
+    let mut outcome = oauth::refresh(&refresh_input, oauth::GATE_REFRESH_TIMEOUT, Some(num));
     outcome.consumed_fp = consumed_fp.clone();
     let Some(successor) = outcome.credentials.clone() else {
         return outcome;
@@ -502,7 +502,7 @@ pub fn refresh_active(
             return ActiveRefresh::Error { kind: "foreign-lineage".into(), struck_fp: None };
         }
         log::info(format!("Refresh starting for active account {num} ({}).", fp19(&input_fp)));
-        let outcome = oauth::refresh(&refresh_input, oauth::ACTIVE_REFRESH_TIMEOUT);
+        let outcome = oauth::refresh(&refresh_input, oauth::ACTIVE_REFRESH_TIMEOUT, Some(num));
         match (outcome.credentials, outcome.error.as_deref()) {
             (Some(successor), _) => {
                 app.set_verdict(app.lineage_key(roster, num, email, &App::fp(&successor)), true);

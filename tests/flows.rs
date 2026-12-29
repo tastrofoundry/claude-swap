@@ -175,6 +175,35 @@ fn auto_quarantines_a_target_whose_refresh_token_is_dead() {
     assert!(sb.live_credentials().contains("rt-a5"));
 }
 
+#[test]
+fn every_refresh_post_is_logged_with_its_account_result_and_no_tokens() {
+    let Fleet { sb, a, .. } = two_accounts("linux");
+    // Slot 1's usage read is refused, so its grant is posted through the gate.
+    sb.server.set_usage_error("at-a1", 401, None);
+    sb.server.set_refresh("rt-a1", "at-a2", "rt-a2");
+    sb.server.set_usage("at-a2", 10.0, 5.0);
+    std::fs::remove_file(sb.data().join("cache/usage.json")).ok();
+    sb.ok(&["list"]);
+    let log = std::fs::read_to_string(sb.data().join("claude-swap.log")).unwrap();
+    let posts: Vec<&str> = log.lines().filter(|l| l.contains("Refresh POST for account")).collect();
+    assert_eq!(posts.len(), 1, "{log}");
+    assert!(posts[0].contains("Refresh POST for account 1: ok in "), "{}", posts[0]);
+    assert!(posts[0].trim_end().ends_with(" s"), "{}", posts[0]);
+    assert!(!posts[0].contains("rt-a1") && !posts[0].contains("at-a2"), "{}", posts[0]);
+
+    // A refused grant logs its kind the same way.
+    sb.server.set_usage_error("at-a2", 401, None);
+    sb.server.set_refresh_dead("rt-a2");
+    std::fs::remove_file(sb.data().join("cache/usage.json")).ok();
+    sb.ok(&["list"]);
+    let log = std::fs::read_to_string(sb.data().join("claude-swap.log")).unwrap();
+    let posts: Vec<&str> = log.lines().filter(|l| l.contains("Refresh POST for account")).collect();
+    assert_eq!(posts.len(), 2, "{log}");
+    assert!(posts[1].contains("Refresh POST for account 1: failed (invalid_grant) in "), "{}", posts[1]);
+    assert!(!posts[1].contains("rt-a2"), "{}", posts[1]);
+    let _ = a;
+}
+
 /// Three accounts whose stored logins end at the given offsets in days
 /// (`None` records no end). Account 3 is the live login.
 fn ended_fleet(ends: [Option<i64>; 3]) -> (Sandbox, Vec<Account>) {

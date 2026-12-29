@@ -81,6 +81,10 @@ struct HttpReply {
     status: u16,
     body: String,
     retry_after_s: Option<f64>,
+    /// Raw `Retry-After` value, for the refresh log's cause (sanitised
+    /// there; header values are server-controlled).
+    retry_after_raw: Option<String>,
+    request_id: Option<String>,
 }
 
 enum HttpFailure {
@@ -116,9 +120,34 @@ fn parse_retry_after(value: Option<&str>) -> Option<f64> {
 fn read_reply(result: Result<ureq::http::Response<ureq::Body>, ureq::Error>) -> Result<HttpReply, HttpFailure> {
     let mut resp = result.map_err(classify_transport)?;
     let status = resp.status().as_u16();
-    let retry_after_s = parse_retry_after(resp.headers().get("retry-after").and_then(|v| v.to_str().ok()));
+    let header = |name: &str| resp.headers().get(name).and_then(|v| v.to_str().ok()).map(str::to_string);
+    let retry_after_raw = header("retry-after");
+    let request_id = header("x-request-id");
+    let retry_after_s = parse_retry_after(retry_after_raw.as_deref());
     let body = resp.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string().map_err(classify_transport)?;
-    Ok(HttpReply { status, body, retry_after_s })
+    Ok(HttpReply { status, body, retry_after_s, retry_after_raw, request_id })
+}
+
+/// Log-safe cause of a transient refresh failure over HTTP: never the body.
+///
+/// Header values are server-controlled, so only a safe character set is kept
+/// (a folded header can carry CR/LF and would forge a log line) and capped.
+fn transient_http_cause(status: u16, retry_after: Option<&str>, request_id: Option<&str>) -> String {
+    let mut parts = vec![format!("HTTP {status}")];
+    for (name, raw) in [("retry-after", retry_after), ("x-request-id", request_id)] {
+        let value: String = raw
+            .unwrap_or("")
+            .chars()
+            .filter(|c| c.is_ascii() && (c.is_ascii_alphanumeric() || " ._:-".contains(*c)))
+            .take(64)
+            .collect::<String>()
+            .trim()
+            .to_string();
+        if !value.is_empty() {
+            parts.push(format!("{name}={value}"));
+        }
+    }
+    parts.join(", ")
 }
 
 fn get(url: &str, headers: &[(&str, &str)], timeout: Duration) -> Result<HttpReply, HttpFailure> {
@@ -238,7 +267,15 @@ fn nonempty(v: Option<&Value>) -> Option<String> {
 /// preserved. Refresh tokens are single-use: an accepted grant retires its
 /// predecessor server-side, so the caller must persist the successor or
 /// preserve it before doing anything else.
-pub fn refresh(credentials: &str, timeout: Duration) -> RefreshOutcome {
+///
+/// `slot` is logging only (an account number, when the caller has one):
+/// without it the "Refresh POST for account" line reads None, and the log
+/// cannot tell which slot's grant was posted. Every attempt that reaches
+/// the POST logs that line with its result and duration; refusals before
+/// the POST (no refresh token, a condemned lineage refused by the caller,
+/// a certificate failure or another pre-reply transport failure) do not,
+/// because no grant can have been spent.
+pub fn refresh(credentials: &str, timeout: Duration, slot: Option<&str>) -> RefreshOutcome {
     let Ok(Value::Object(blob)) = serde_json::from_str::<Value>(credentials) else {
         return RefreshOutcome::failed("transient");
     };
@@ -266,10 +303,31 @@ pub fn refresh(credentials: &str, timeout: Duration) -> RefreshOutcome {
              `cswap add`."
         ));
     };
+    let account = slot.unwrap_or("None");
+    let started = std::time::Instant::now();
+    // One line per POST that was attempted: result and duration, with a
+    // log-safe cause only (status and sanitised headers, or a failure
+    // class) — never a body, which can hold tokens.
+    let log_ok = |started: std::time::Instant| {
+        log::info(format!("Refresh POST for account {account}: ok in {:.1} s", started.elapsed().as_secs_f64()));
+    };
+    let log_failed = |started: std::time::Instant, kind: &str| {
+        log::info(format!(
+            "Refresh POST for account {account}: failed ({kind}) in {:.1} s",
+            started.elapsed().as_secs_f64()
+        ));
+    };
+    let log_transient = |started: std::time::Instant, cause: &str| {
+        log::info(format!(
+            "Refresh POST for account {account}: failed (transient): {cause} in {:.1} s",
+            started.elapsed().as_secs_f64()
+        ));
+    };
     let reply = match post_json(&token_url(), &[], &body, timeout) {
         Ok(r) => r,
         Err(HttpFailure::Timeout) => {
             fate_unknown("timeout");
+            log_transient(started, "TimeoutError");
             return RefreshOutcome::failed("transient");
         }
         Err(HttpFailure::TlsCert) => {
@@ -298,25 +356,34 @@ pub fn refresh(credentials: &str, timeout: Duration) -> RefreshOutcome {
         log::info(format!("OAuth refresh for {fp19} rejected: HTTP {} ({logged})", reply.status));
         if matches!(reply.status, 400 | 401 | 403) {
             match code.as_deref() {
-                Some("invalid_grant") => return RefreshOutcome::failed("invalid_grant"),
-                Some("invalid_client") => return RefreshOutcome::failed("invalid_client"),
+                Some(kind @ ("invalid_grant" | "invalid_client")) => {
+                    log_failed(started, kind);
+                    return RefreshOutcome::failed(kind);
+                }
                 _ => {}
             }
         }
         if reply.status >= 500 {
             fate_unknown(&format!("HTTP {}", reply.status));
         }
+        log_transient(
+            started,
+            &transient_http_cause(reply.status, reply.retry_after_raw.as_deref(), reply.request_id.as_deref()),
+        );
         return RefreshOutcome::failed("transient");
     }
     let Ok(resp) = serde_json::from_str::<Value>(&reply.body) else {
         fate_unknown("unparseable reply");
+        log_transient(started, "JSONDecodeError");
         return RefreshOutcome::failed("transient");
     };
     let Some((credentials, token_account)) = apply_token_reply(blob, &resp, creds::now_ms()) else {
         // Nothing to save: a failure to retry, not a success.
         fate_unknown("200 with no token");
+        log_transient(started, "200 with no token");
         return RefreshOutcome::failed("transient");
     };
+    log_ok(started);
     RefreshOutcome { credentials: Some(credentials), error: None, token_account, consumed_fp: Some(fp), stashed: false }
 }
 
@@ -467,6 +534,30 @@ mod tests {
 
     fn rotated(credentials: &str) -> Value {
         serde_json::from_str::<Value>(credentials).unwrap()["claudeAiOauth"].clone()
+    }
+
+    #[test]
+    fn a_transient_http_cause_names_only_status_and_sanitised_headers() {
+        let cause = |status: u16, retry: Option<&str>, req: Option<&str>| transient_http_cause(status, retry, req);
+        assert_eq!(
+            cause(429, Some("30"), Some("req_abc")),
+            "HTTP 429, retry-after=30, x-request-id=req_abc"
+        );
+        assert_eq!(cause(500, None, None), "HTTP 500");
+        assert_eq!(cause(429, Some(""), Some("")), "HTTP 429");
+        // CR/LF dropped (no forged line), an emptied value omitted.
+        assert_eq!(
+            cause(429, Some("\r\n "), Some("req_a\r\nForged: x")),
+            "HTTP 429, x-request-id=req_aForged: x"
+        );
+        // An HTTP-date keeps its spaces; the comma goes.
+        assert_eq!(
+            cause(429, Some("Wed, 21 Oct 2015 07:28:00 GMT"), None),
+            "HTTP 429, retry-after=Wed 21 Oct 2015 07:28:00 GMT"
+        );
+        assert_eq!(cause(429, None, Some(&"A".repeat(200))), format!("HTTP 429, x-request-id={}", "A".repeat(64)));
+        // Non-ASCII letters and digits are dropped, not kept as alphanumerics.
+        assert_eq!(cause(429, None, Some("r\u{e9}q\u{663}")), "HTTP 429, x-request-id=rq");
     }
 
     #[test]
