@@ -171,7 +171,7 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
     };
 
     // Local reads under cswap's lock; never the POST.
-    let (refresh_input, consumed_fp) = {
+    let (refresh_input, consumed_fp, condemned) = {
         let Ok(_lock) = FileLock::acquire(&app.paths.lock_file) else {
             return RefreshOutcome::failed("transient");
         };
@@ -220,7 +220,11 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
             return RefreshOutcome::failed("wrong-account");
         }
         let consumed = fp(&input);
-        (input, consumed)
+        // A lineage an identity lookup in this process already confirmed is
+        // another account's is never spent: spending it would log that
+        // account out to renew a login this slot must not hold.
+        let condemned = app.confirmed_foreign(&roster, num, email, &App::fp(&input));
+        (input, consumed, condemned)
     };
 
     // Someone already refreshed since the caller's read: use that, no POST.
@@ -246,8 +250,12 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
         _ => {}
     }
 
+    if condemned {
+        return RefreshOutcome { error: Some("foreign-lineage".into()), consumed_fp, ..Default::default() };
+    }
+
     log::info(format!("Refresh starting for account {num} ({}).", fp19(&consumed_fp)));
-    let mut outcome = oauth::refresh(&refresh_input, oauth::GATE_REFRESH_TIMEOUT);
+    let mut outcome = oauth::refresh(&refresh_input, oauth::GATE_REFRESH_TIMEOUT, Some(num));
     outcome.consumed_fp = consumed_fp.clone();
     let Some(successor) = outcome.credentials.clone() else {
         return outcome;
@@ -348,8 +356,10 @@ pub enum ActiveRefresh {
     Foreign,
     /// The refresh failed; `struck_fp` is set when the lineage is dead.
     Error { kind: String, struck_fp: Option<String> },
-    /// The successor reached the backup but not the live store.
-    LiveWriteFailed,
+    /// The successor reached the backup but not the live store. `posted`
+    /// says whether this pass sent the refresh POST (false for a plain
+    /// backup restore), for the usage store's attempt accounting.
+    LiveWriteFailed { posted: bool },
     /// The live store could not be read for certain under the locks, so
     /// nothing was spent.
     KeychainUnavailable,
@@ -490,8 +500,11 @@ pub fn refresh_active(
         (backup.clone(), true)
     } else {
         let input_fp = fp(&refresh_input);
+        if app.confirmed_foreign(roster, num, email, &App::fp(&refresh_input)) {
+            return ActiveRefresh::Error { kind: "foreign-lineage".into(), struck_fp: None };
+        }
         log::info(format!("Refresh starting for active account {num} ({}).", fp19(&input_fp)));
-        let outcome = oauth::refresh(&refresh_input, oauth::ACTIVE_REFRESH_TIMEOUT);
+        let outcome = oauth::refresh(&refresh_input, oauth::ACTIVE_REFRESH_TIMEOUT, Some(num));
         match (outcome.credentials, outcome.error.as_deref()) {
             (Some(successor), _) => {
                 app.set_verdict(app.lineage_key(roster, num, email, &App::fp(&successor)), true);
@@ -573,11 +586,11 @@ pub fn refresh_active(
                 "The live store could not be read again before account {num}'s renewed login was written to \
                  it; it was left alone and the renewed login is in the slot's backup."
             ));
-            ActiveRefresh::LiveWriteFailed
+            ActiveRefresh::LiveWriteFailed { posted: !restore }
         }
         LiveStore::WriteFailed => {
             log::error(format!("Refreshed active account {num} but could not write the live login"));
-            ActiveRefresh::LiveWriteFailed
+            ActiveRefresh::LiveWriteFailed { posted: !restore }
         }
     }
 }

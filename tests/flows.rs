@@ -176,6 +176,109 @@ fn auto_quarantines_a_target_whose_refresh_token_is_dead() {
 }
 
 #[test]
+fn every_refresh_post_is_logged_with_its_account_result_and_no_tokens() {
+    let Fleet { sb, a, .. } = two_accounts("linux");
+    // Slot 1's usage read is refused, so its grant is posted through the gate.
+    sb.server.set_usage_error("at-a1", 401, None);
+    sb.server.set_refresh("rt-a1", "at-a2", "rt-a2");
+    sb.server.set_usage("at-a2", 10.0, 5.0);
+    std::fs::remove_file(sb.data().join("cache/usage.json")).ok();
+    sb.ok(&["list"]);
+    let log = std::fs::read_to_string(sb.data().join("claude-swap.log")).unwrap();
+    let posts: Vec<&str> = log.lines().filter(|l| l.contains("Refresh POST for account")).collect();
+    assert_eq!(posts.len(), 1, "{log}");
+    assert!(posts[0].contains("Refresh POST for account 1: ok in "), "{}", posts[0]);
+    assert!(posts[0].trim_end().ends_with(" s"), "{}", posts[0]);
+    assert!(!posts[0].contains("rt-a1") && !posts[0].contains("at-a2"), "{}", posts[0]);
+
+    // A refused grant logs its kind the same way.
+    sb.server.set_usage_error("at-a2", 401, None);
+    sb.server.set_refresh_dead("rt-a2");
+    std::fs::remove_file(sb.data().join("cache/usage.json")).ok();
+    sb.ok(&["list"]);
+    let log = std::fs::read_to_string(sb.data().join("claude-swap.log")).unwrap();
+    let posts: Vec<&str> = log.lines().filter(|l| l.contains("Refresh POST for account")).collect();
+    assert_eq!(posts.len(), 2, "{log}");
+    assert!(posts[1].contains("Refresh POST for account 1: failed (invalid_grant) in "), "{}", posts[1]);
+    assert!(!posts[1].contains("rt-a2"), "{}", posts[1]);
+    let _ = a;
+}
+
+/// Three accounts whose stored logins end at the given offsets in days
+/// (`None` records no end). Account 3 is the live login.
+fn ended_fleet(ends: [Option<i64>; 3]) -> (Sandbox, Vec<Account>) {
+    let sb = Sandbox::new("linux");
+    let accounts = vec![
+        Account::new("one@example.com", "uuid-1"),
+        Account::new("two@example.com", "uuid-2"),
+        Account::new("three@example.com", "uuid-3"),
+    ];
+    for (i, account) in accounts.iter().enumerate() {
+        let n = i + 1;
+        let mut oauth = json!({
+            "accessToken": format!("at-{n}"), "refreshToken": format!("rt-{n}"),
+            "expiresAt": (now() + 3600) * 1000,
+            "scopes": ["user:inference", "user:profile"],
+        });
+        if let Some(days) = ends[i] {
+            oauth["refreshTokenExpiresAt"] = json!((now() + days * 86400) * 1000);
+        }
+        sb.server.set_profile(&format!("at-{n}"), account);
+        sb.server.set_usage(&format!("at-{n}"), 10.0, 5.0);
+        sb.login_as(account, &json!({"claudeAiOauth": oauth}).to_string());
+        sb.ok(&["add"]);
+    }
+    (sb, accounts)
+}
+
+#[test]
+fn automatic_selection_passes_over_an_ended_login_but_an_explicit_switch_is_accepted() {
+    let (sb, accounts) = ended_fleet([None, Some(-1), Some(30)]);
+    // An explicit switch to the ended slot is still accepted.
+    sb.ok(&["switch", "2"]);
+    assert!(sb.live_credentials().contains("rt-2"));
+    sb.ok(&["switch", "1"]);
+    // Rotation skips it and says why.
+    let out = sb.ok(&["switch"]);
+    assert!(out.contains("Account-2 (login ended, sign in again with cswap login 2)"), "{out}");
+    assert!(sb.live_credentials().contains("rt-3"));
+    // The same holds by usage ranking.
+    sb.ok(&["switch", "1"]);
+    sb.server.set_usage("at-1", 90.0, 40.0);
+    sb.server.set_usage("at-2", 0.0, 0.0);
+    sb.server.set_usage("at-3", 50.0, 10.0);
+    std::fs::remove_file(sb.data().join("cache/usage.json")).ok();
+    sb.ok(&["switch", "--strategy", "best"]);
+    assert!(sb.live_credentials().contains("rt-3"));
+    sb.ok(&["switch", "1"]);
+    classic(&sb);
+    sb.server.set_usage("at-1", 99.0, 40.0);
+    sb.server.set_usage("at-2", 0.0, 0.0);
+    sb.server.set_usage("at-3", 50.0, 10.0);
+    std::fs::remove_file(sb.data().join("cache/usage.json")).ok();
+    let out = sb.run(&["auto", "--once", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let ev = events(&stdout(&out));
+    let switch = event(&ev, "switch");
+    assert_eq!(switch["to"], json!({"number": 3, "email": accounts[2].email}));
+    assert!(sb.live_credentials().contains("rt-3"));
+}
+
+#[test]
+fn the_engine_still_acts_on_a_live_slot_whose_stored_copy_has_ended() {
+    let (sb, accounts) = ended_fleet([Some(-1), Some(-1), Some(30)]);
+    sb.ok(&["switch", "1"]);
+    classic(&sb);
+    sb.server.set_usage("at-1", 99.0, 40.0);
+    sb.server.set_usage("at-2", 0.0, 0.0);
+    sb.server.set_usage("at-3", 50.0, 10.0);
+    std::fs::remove_file(sb.data().join("cache/usage.json")).ok();
+    let out = sb.run(&["auto", "--once", "--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(event(&events(&stdout(&out)), "switch")["to"], json!({"number": 3, "email": accounts[2].email}));
+}
+
+#[test]
 fn auto_human_output_reads_as_a_log() {
     let Fleet { sb, a, b } = two_accounts("linux");
     classic(&sb);

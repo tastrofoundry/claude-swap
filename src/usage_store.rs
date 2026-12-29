@@ -38,6 +38,12 @@ const RETRY_AFTER_MARGIN_S: f64 = 900.0;
 const RETRY_AFTER_FLOOR_CAP_S: f64 = 4500.0;
 /// One permanent refresh failure quarantines a slot.
 pub const AUTH_DEAD_STRIKES: i64 = 1;
+/// Cap on fetch attempts per identity per trailing hour, on top of every
+/// cadence and backoff rule, so no caller can push a burst past what the
+/// endpoint admits (30 from a rested identity). The steady cadence stays
+/// well under it.
+pub const ATTEMPTS_PER_HOUR_MAX: usize = 28;
+pub const ATTEMPT_WINDOW_S: f64 = 3600.0;
 const SCHEMA_VERSION: i64 = 2;
 
 pub const SENTINEL_NO_CREDENTIALS: &str = "no credentials";
@@ -96,6 +102,10 @@ pub struct UsageEntry {
     pub trust_extended: bool,
     pub live_claim: bool,
     pub held_until: Option<f64>,
+    /// Attempts still inside the trailing hour (the count reserve refuses
+    /// on at [`ATTEMPTS_PER_HOUR_MAX`]), so a read-model consumer can honour
+    /// the same cap without a second copy of the count.
+    pub attempts_in_window: usize,
     /// Usage requests this tool made for the account in the trailing hour.
     pub requests_last_hour: usize,
     /// Whether a row exists for this identity at all.
@@ -157,6 +167,9 @@ pub struct FetchRecord {
     pub retry_after_s: Option<f64>,
     /// A derived state for this pass; never persisted.
     pub sentinel: Option<String>,
+    /// On a sentinel: did the pass send a request for this account? One
+    /// that sent none gives its attempt back to the hourly cap.
+    pub sent: bool,
     /// Lineage of the blob whose refresh was permanently refused.
     pub struck_fp: Option<String>,
     /// Access token the server refused for a credential cswap may not refresh.
@@ -203,6 +216,18 @@ fn s(row: &Object, key: &str) -> Option<String> {
 
 fn i(row: &Object, key: &str) -> i64 {
     row.get(key).and_then(Value::as_i64).unwrap_or(0)
+}
+
+/// The row's `attempts` ledger, filtered to timestamps still inside the
+/// trailing hour. A row with no ledger (stored without one, or never
+/// fetched) reads as empty rather than refusing it. A stamp from a clock
+/// that ran ahead does not count.
+fn pruned_attempts(row: &Object, now: f64) -> Vec<f64> {
+    let cutoff = now - ATTEMPT_WINDOW_S;
+    row.get("attempts")
+        .and_then(Value::as_array)
+        .map(|a| a.iter().filter_map(Value::as_f64).filter(|t| cutoff < *t && *t <= now).collect())
+        .unwrap_or_default()
 }
 
 /// When this tool's usage requests for a row went out, within the trailing
@@ -319,21 +344,31 @@ impl UsageStore {
             }
             _ => false,
         };
+        // At nextPollAt the entry is due, but a tick can be minutes away:
+        // its staleness stays scheduler-chosen until the poll was attempted
+        // or one poll interval has passed, so a declined row does not hold
+        // off the unknown-path takeover.
+        let poll_interval_s = f(row, "pollIntervalS");
+        let last_attempt_at = f(row, "lastAttemptAt");
+        let poll_grace_s = poll_interval_s.unwrap_or(0.0).max(POST_429_MIN_INTERVAL_S);
+        let poll_untried =
+            next_poll_at.is_some_and(|t| now < t + poll_grace_s && last_attempt_at.is_none_or(|a| a < t));
         let trust_extended = within_ceiling
             && (consecutive_failures > 0
                 || next_poll_at.is_some_and(|t| now < t)
+                || poll_untried
                 || claim
                 || held_until.is_some_and(|t| now < t));
         UsageEntry {
             sentinel: None,
             last_good,
             fetched_at,
-            last_attempt_at: f(row, "lastAttemptAt"),
+            last_attempt_at,
             consecutive_failures,
             last_error,
             backoff_until: f(row, "backoffUntil"),
             next_poll_at,
-            poll_interval_s: f(row, "pollIntervalS"),
+            poll_interval_s,
             last_429_at: f(row, "last429At"),
             auth_dead_strikes: i(row, "authDeadStrikes"),
             struck_fingerprint: s(row, "struckFingerprint"),
@@ -341,6 +376,7 @@ impl UsageStore {
             trust_extended,
             live_claim: claim,
             held_until,
+            attempts_in_window: pruned_attempts(row, now).len(),
             requests_last_hour: request_times(row, now).len(),
             exists: true,
         }
@@ -387,8 +423,13 @@ impl UsageStore {
                 // A missing or mismatched row is a fresh start: always fetch.
                 None => true,
                 Some(row) => {
+                    // The hourly attempt cap binds in every mode, forced or
+                    // scheduled: a row that already spent its budget this
+                    // trailing hour is ineligible however due or stale it
+                    // looks.
                     let dead = !struck_ok.contains(num) && i(row, "authDeadStrikes") >= AUTH_DEAD_STRIKES;
-                    let blocked = dead
+                    let blocked = pruned_attempts(row, now).len() >= ATTEMPTS_PER_HOUR_MAX
+                        || dead
                         || f(row, "backoffUntil").is_some_and(|t| now < t)
                         || f(row, "heldUntil").is_some_and(|t| now < t)
                         || live_claim(row, now);
@@ -417,6 +458,9 @@ impl UsageStore {
             let mut row = existing.cloned().unwrap_or_else(|| fresh_row(identity));
             let claim_id = random_hex(16);
             row.insert("lastAttemptAt".into(), json!(now));
+            let mut attempts = pruned_attempts(&row, now);
+            attempts.push(now);
+            row.insert("attempts".into(), json!(attempts));
             row.insert("claimId".into(), json!(claim_id));
             row.insert("claimUntil".into(), json!(now + CLAIM_TTL_S));
             accounts.insert(num.clone(), Value::Object(row));
@@ -462,6 +506,13 @@ impl UsageStore {
             if outcome.sentinel.is_some() {
                 if let Some(fp) = &outcome.rejected_fp {
                     row.insert("rejectedFingerprint".into(), json!(fp));
+                }
+                // The cap is on requests. A fenced outcome that sent none
+                // takes back the stamp its reserve wrote.
+                if !outcome.sent {
+                    let last = f(&row, "lastAttemptAt");
+                    let kept: Vec<f64> = pruned_attempts(&row, now).into_iter().filter(|t| Some(*t) != last).collect();
+                    row.insert("attempts".into(), json!(kept));
                 }
             } else {
                 row.insert("lastAttemptAt".into(), json!(now));
@@ -783,6 +834,142 @@ mod tests {
 
     fn reserve_one(store: &UsageStore, mode: ReserveMode, now: f64) -> HashMap<String, String> {
         store.reserve(&["1".to_string()], &ids(), mode, &HashSet::new(), now).unwrap()
+    }
+
+    fn seed_row(dir: &std::path::Path, num: &str, email: &str, fields: Value) {
+        let path = dir.join("usage.json");
+        let mut accounts = std::fs::read(&path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<Value>(&b).ok())
+            .and_then(|d| d.get("accounts").and_then(Value::as_object).cloned())
+            .unwrap_or_default();
+        let mut row = json!({"email": email, "organizationUuid": ""});
+        for (k, v) in fields.as_object().unwrap() {
+            row[k] = v.clone();
+        }
+        accounts.insert(num.to_string(), row);
+        std::fs::create_dir_all(dir).unwrap();
+        std::fs::write(&path, json!({"schemaVersion": 2, "accounts": accounts}).to_string()).unwrap();
+    }
+
+    #[test]
+    fn at_the_hourly_cap_reserve_refuses_in_every_mode() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        let attempts: Vec<f64> = (0..ATTEMPTS_PER_HOUR_MAX).map(|i| now - i as f64 * 10.0).collect();
+        seed_row(
+            dir.path(),
+            "1",
+            "a@x.com",
+            json!({"fetchedAt": now - SERVE_TTL_S - 1.0, "nextPollAt": now - 1.0, "attempts": attempts}),
+        );
+        assert_eq!(store.entries(&ids(), &[], now)["1"].attempts_in_window, ATTEMPTS_PER_HOUR_MAX);
+        for mode in [ReserveMode::OnDemand, ReserveMode::Scheduled, ReserveMode::Urgent] {
+            assert!(reserve_one(&store, mode, now).is_empty(), "{mode:?}");
+        }
+    }
+
+    #[test]
+    fn an_aged_out_attempt_frees_a_slot_and_the_new_stamp_is_recorded() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        let mut attempts = vec![now - ATTEMPT_WINDOW_S - 1.0];
+        attempts.extend((0..ATTEMPTS_PER_HOUR_MAX - 1).map(|i| now - i as f64 * 10.0));
+        seed_row(
+            dir.path(),
+            "1",
+            "a@x.com",
+            json!({"fetchedAt": now - SERVE_TTL_S - 1.0, "nextPollAt": now - 1.0, "attempts": attempts}),
+        );
+        assert_eq!(reserve_one(&store, ReserveMode::OnDemand, now).len(), 1);
+        let doc: Value = serde_json::from_slice(&std::fs::read(dir.path().join("usage.json")).unwrap()).unwrap();
+        let recorded: Vec<f64> =
+            doc["accounts"]["1"]["attempts"].as_array().unwrap().iter().filter_map(Value::as_f64).collect();
+        assert!(recorded.contains(&now));
+        assert!(recorded.iter().all(|t| *t > now - ATTEMPT_WINDOW_S), "{recorded:?}");
+    }
+
+    #[test]
+    fn stamps_ahead_of_the_clock_do_not_count() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        let attempts: Vec<f64> = (0..ATTEMPTS_PER_HOUR_MAX).map(|i| now + 100.0 + i as f64).collect();
+        seed_row(dir.path(), "1", "a@x.com", json!({"attempts": attempts}));
+        assert_eq!(store.entries(&ids(), &[], now)["1"].attempts_in_window, 0);
+        assert_eq!(reserve_one(&store, ReserveMode::Urgent, now).len(), 1);
+    }
+
+    #[test]
+    fn a_row_without_an_attempts_ledger_remains_eligible() {
+        // Rows written before the ledger existed (by either tool) carry no
+        // `attempts` field: they read as no attempts, never as capped.
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        seed_row(
+            dir.path(),
+            "1",
+            "a@x.com",
+            json!({"fetchedAt": now - SERVE_TTL_S - 1.0, "nextPollAt": now - 1.0, "lastGood": usage(40.0)}),
+        );
+        let entry = &store.entries(&ids(), &[], now)["1"];
+        assert_eq!(entry.attempts_in_window, 0);
+        assert_eq!(reserve_one(&store, ReserveMode::OnDemand, now).len(), 1);
+    }
+
+    #[test]
+    fn a_sentinel_that_sent_nothing_is_not_counted_but_one_that_sent_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let mut now = 1_000_000.0;
+        for pass in 0..ATTEMPTS_PER_HOUR_MAX + 12 {
+            let claims = reserve_one(&store, ReserveMode::Urgent, now);
+            assert_eq!(claims.len(), 1, "pass {pass} was refused");
+            let outcomes = HashMap::from([("1".to_string(), FetchRecord::sentinel(SENTINEL_TOKEN_EXPIRED))]);
+            store.record(&outcomes, &ids(), &claims, &HashMap::new(), now).unwrap();
+            now += 60.0;
+        }
+        assert_eq!(store.entries(&ids(), &[], now)["1"].attempts_in_window, 0);
+        let claims = reserve_one(&store, ReserveMode::Urgent, now);
+        let mut sent = FetchRecord::sentinel(SENTINEL_TOKEN_EXPIRED);
+        sent.sent = true;
+        store.record(&HashMap::from([("1".to_string(), sent)]), &ids(), &claims, &HashMap::new(), now).unwrap();
+        assert_eq!(store.entries(&ids(), &[], now)["1"].attempts_in_window, 1);
+    }
+
+    #[test]
+    fn a_due_poll_not_yet_attempted_keeps_its_trust_for_one_interval() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        let ids2: Identities = HashMap::from([
+            ("1".to_string(), ("a@x.com".to_string(), String::new())),
+            ("2".to_string(), ("b@x.com".to_string(), String::new())),
+        ]);
+        let due = now + 600.0;
+        for num in ["1", "2"] {
+            let claims = store.reserve(&[num.to_string()], &ids2, ReserveMode::OnDemand, &HashSet::new(), now).unwrap();
+            let outcomes = HashMap::from([(num.to_string(), FetchRecord::ok(Some(usage(40.0))))]);
+            let plans = HashMap::from([(num.to_string(), (due, 600.0))]);
+            store.record(&outcomes, &ids2, &claims, &plans, now).unwrap();
+        }
+        // Within the plan, past the plain freshness window: trusted.
+        assert_eq!(store.entries(&ids2, &[], now + 400.0)["1"].decision(now + 400.0), Decision::Usage(usage(40.0)));
+        // Past nextPollAt the poll is due but may not have been tried yet:
+        // still scheduler-chosen.
+        assert_eq!(store.entries(&ids2, &[], due + 50.0)["1"].decision(due + 50.0), Decision::Usage(usage(40.0)));
+        // Once slot 2's poll was attempted and no fresh fetch landed, it is not.
+        store.reserve(&["2".to_string()], &ids2, ReserveMode::Urgent, &HashSet::new(), due + 50.0).unwrap();
+        let after = due + 50.0 + CLAIM_TTL_S + 1.0;
+        let entries = store.entries(&ids2, &[], after);
+        assert_eq!(entries["1"].decision(after), Decision::Usage(usage(40.0)));
+        assert_eq!(entries["2"].decision(after), Decision::Unknown);
+        // Nor does an untried poll outlive one poll interval past its due time.
+        assert_eq!(store.entries(&ids2, &[], due + 599.0)["1"].decision(due + 599.0), Decision::Usage(usage(40.0)));
+        assert_eq!(store.entries(&ids2, &[], due + 601.0)["1"].decision(due + 601.0), Decision::Unknown);
     }
 
     #[test]

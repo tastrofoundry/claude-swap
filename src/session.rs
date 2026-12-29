@@ -1027,6 +1027,12 @@ fn setup_session(
                 )))
             }
             (Some("live-login"), _) => return Err(e_live_login(num)),
+            (Some("foreign-lineage"), _) => {
+                return Err(Error::Session(format!(
+                    "Account-{num} ({email}): the stored login is another account's, so no session can start \
+                     from it. Log in as {email} and run: cswap add --slot {num}"
+                )))
+            }
             (Some("invalid_grant" | "no_refresh_token" | "wrong-account"), _) => {
                 return Err(Error::Session(format!("Account-{num} needs a new login. Run cswap login {num}.")))
             }
@@ -1320,6 +1326,7 @@ mod tests {
             paths,
             verdicts: Default::default(),
             session_login_looks: Default::default(),
+            ignored_logins: Default::default(),
         }
     }
 

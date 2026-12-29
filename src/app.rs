@@ -1,7 +1,7 @@
 //! The application context: paths, stores, settings, and the helpers every
 //! command shares.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -51,6 +51,9 @@ pub struct App {
     /// memory only: a dashboard repeats its pass every few seconds, and the
     /// look reads a Keychain item and a backup.
     pub session_login_looks: Mutex<HashMap<(String, String), (Instant, bool)>>,
+    /// Fingerprints already logged by
+    /// [`log_ignored_degraded_login`](App::log_ignored_degraded_login).
+    pub ignored_logins: Mutex<HashSet<Option<String>>>,
 }
 
 impl App {
@@ -82,6 +85,7 @@ impl App {
             settings,
             verdicts: Mutex::new(HashMap::new()),
             session_login_looks: Mutex::new(HashMap::new()),
+            ignored_logins: Mutex::new(HashSet::new()),
         })
     }
 
@@ -470,6 +474,19 @@ impl App {
         !entry.is_some_and(|entry| entry.token_dead(creds::credential_fingerprint(&stored).as_deref()))
     }
 
+    /// Whether the slot's stored login is past the end it records
+    /// (`refreshTokenExpiresAt`). A login recording no end is not ended.
+    pub fn login_ended(&self, roster: &Roster, num: &str) -> bool {
+        let email = roster.email(num);
+        let (stored, _) = self.store.read_backup_cached(num, &email);
+        creds::login_expires_at_epoch(&stored).is_some_and(|end| end <= crate::timefmt::now_epoch())
+    }
+
+    /// Slots whose stored login is past the end it records.
+    pub fn ended_login_numbers(&self, roster: &Roster) -> std::collections::HashSet<String> {
+        roster.sequence().into_iter().map(|n| n.to_string()).filter(|n| self.login_ended(roster, n)).collect()
+    }
+
     /// Slots in rotation order that can be switched to and are not disabled.
     pub fn switchable_numbers(&self, roster: &Roster) -> Vec<String> {
         let entries = self.usage.entries(&self.identities(roster), &[], crate::timefmt::now_epoch());
@@ -701,6 +718,40 @@ impl App {
     pub fn fp(credentials: &str) -> String {
         creds::credential_fingerprint(credentials).unwrap_or_default()
     }
+
+    /// Log that a live login which differs from this slot's backup, or
+    /// cannot be compared with it, is not saved because the read of it was
+    /// degraded. Once per login in this process: every pass sees the same
+    /// one until the Keychain answers.
+    ///
+    /// The display cache is enough for a log line and spares a failing
+    /// Keychain another read. Only the fingerprint head is logged, never
+    /// credential material.
+    pub fn log_ignored_degraded_login(&self, num: &str, email: &str, credentials: &str) {
+        let fingerprint = creds::credential_fingerprint(credentials);
+        if self.ignored_logins.lock().map(|seen| seen.contains(&fingerprint)).unwrap_or(false) {
+            return;
+        }
+        // A failed Keychain read would time this pin out and serve the
+        // leftover item.
+        let (backup, unreadable) = if self.store.residual_verdict() == Some(false) {
+            (String::new(), true)
+        } else {
+            self.store.read_backup_cached(num, email)
+        };
+        if !unreadable && fingerprint == creds::credential_fingerprint(&backup) {
+            return;
+        }
+        let first = self.ignored_logins.lock().map(|mut seen| seen.insert(fingerprint.clone())).unwrap_or(false);
+        if !first {
+            return;
+        }
+        let head: String = fingerprint.as_deref().unwrap_or("").chars().take(19).collect();
+        log::info(format!(
+            "login: account {num}, {head} not saved: degraded read{}",
+            if unreadable { " (could not be compared with the backup)" } else { "" }
+        ));
+    }
 }
 
 /// Whether this process runs inside a container.
@@ -748,6 +799,7 @@ mod tests {
             paths,
             verdicts: std::sync::Mutex::new(HashMap::new()),
             session_login_looks: std::sync::Mutex::new(HashMap::new()),
+            ignored_logins: Default::default(),
         }
     }
 
@@ -815,5 +867,58 @@ mod tests {
         // An earlier probe found this lineage not to be slot 2's.
         app.set_verdict(app.lineage_key(&roster, "2", "2@x.com", &App::fp(&live)), false);
         assert_eq!(app.stamp_slot(&roster, &live, &reads, Some("1")), None);
+    }
+
+    #[test]
+    fn only_a_passed_end_counts_as_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.setup_directories().unwrap();
+        let now_ms = creds::now_ms();
+        let with_end = |token: &str, days: i64| {
+            json!({"claudeAiOauth": {
+                "accessToken": format!("at-{token}"), "refreshToken": format!("rt-{token}"),
+                "expiresAt": 9_999_999_999_000i64,
+                "refreshTokenExpiresAt": now_ms + days * 86_400_000,
+            }})
+            .to_string()
+        };
+        let mut roster = Roster::empty();
+        for (num, creds) in
+            [("1", login("1", 9_999_999_999_000, None)), ("2", with_end("2", -1)), ("3", with_end("3", 4))]
+        {
+            roster.accounts_mut().insert(num.into(), json!({"email": format!("{num}@x.com")}));
+            app.write_account_credentials(num, &format!("{num}@x.com"), &creds).unwrap();
+        }
+        roster.set_sequence(vec![1, 2, 3]);
+        // Slot 1 records no end at all, which is not an end.
+        assert_eq!(app.ended_login_numbers(&roster), ["2".to_string()].into_iter().collect());
+        assert!(app.login_ended(&roster, "2"));
+        assert!(!app.login_ended(&roster, "1"));
+        assert!(!app.login_ended(&roster, "3"));
+    }
+
+    #[test]
+    fn a_degraded_login_is_logged_once_and_only_when_it_differs_from_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.setup_directories().unwrap();
+        let live = login("live", 9_999_999_999_000, None);
+        let backup = login("backup", 9_999_999_999_000, None);
+        app.write_account_credentials("2", "b@example.com", &backup).unwrap();
+
+        // Differs from the backup: remembered (and logged) once.
+        app.log_ignored_degraded_login("2", "b@example.com", &live);
+        app.log_ignored_degraded_login("2", "b@example.com", &live);
+        assert_eq!(app.ignored_logins.lock().unwrap().len(), 1);
+        assert!(app.ignored_logins.lock().unwrap().contains(&creds::credential_fingerprint(&live)));
+
+        // The steady state (live already matches the backup) is not a
+        // detected login: nothing is remembered, so no line is emitted.
+        app.write_account_credentials("2", "b@example.com", &live).unwrap();
+        let other = login("other", 9_999_999_999_000, None);
+        app.write_account_credentials("3", "c@example.com", &other).unwrap();
+        app.log_ignored_degraded_login("3", "c@example.com", &other);
+        assert_eq!(app.ignored_logins.lock().unwrap().len(), 1);
     }
 }

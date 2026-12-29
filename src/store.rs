@@ -283,6 +283,13 @@ impl CredentialStore {
         );
     }
 
+    /// What a pin observed about the residual active item: `Some(true)` the
+    /// delete returned, `Some(false)` it could not run, `None` no pin. A
+    /// `Some(false)` pin must not be timed out by another Keychain read.
+    pub fn residual_verdict(&self) -> Option<bool> {
+        self.st().residual_verdict
+    }
+
     /// The Keychain cannot be asked, so an empty read proves nothing.
     fn keychain_unreadable(&self) -> bool {
         if !self.platform.is_macos() || self.use_keychain() {

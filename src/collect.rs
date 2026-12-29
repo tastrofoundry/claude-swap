@@ -123,8 +123,15 @@ fn record_error(num: &str, error: FetchError) -> FetchRecord {
 }
 
 const DEAD: [&str; 2] = ["invalid_grant", "no_refresh_token"];
-const DETERMINISTIC: [&str; 6] =
-    ["store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable", "stash-write-failed", "live-login"];
+const DETERMINISTIC: [&str; 7] = [
+    "store-unmirrored",
+    "invalid_client",
+    "consume-busy",
+    "stash-unreadable",
+    "stash-write-failed",
+    "foreign-lineage",
+    "live-login",
+];
 
 /// Fetch usage with a credential. `refreshable` lets a token the server
 /// refused be renewed through the slot's consume gate.
@@ -184,7 +191,12 @@ fn read_only_fetch(app: &App, num: &str, email: &str, credentials: &str, entry: 
     }
     let record = try_fetch(app, num, email, credentials, false);
     if record.error.as_deref() == Some("http-401") {
-        return FetchRecord { sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()), rejected_fp: stamp, ..Default::default() };
+        return FetchRecord {
+            sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()),
+            rejected_fp: stamp,
+            sent: true,
+            ..Default::default()
+        };
     }
     record
 }
@@ -240,6 +252,9 @@ fn fetch_active(
     active: &ActiveCredentials,
 ) -> (FetchRecord, String) {
     let seen = active.value.clone().unwrap_or_default();
+    // Whether this pass has sent a request for the account, for the usage
+    // store's attempt accounting on sentinel outcomes.
+    let mut sent = false;
     let mut forced: Option<FetchRecord> = None;
     if !creds::is_access_token_expired(&seen) {
         let record = try_fetch(app, num, email, &seen, false);
@@ -248,14 +263,26 @@ fn fetch_active(
                 // The server accepted this credential: keep the backup on
                 // its lineage, and notice a login that is not this slot's.
                 if refresh::resync_rotated_backup(app, roster, num, email, org_uuid, &seen) == Some(false) {
-                    return (FetchRecord::sentinel(SENTINEL_FOREIGN), seen);
+                    return (
+                        FetchRecord { sentinel: Some(SENTINEL_FOREIGN.into()), sent: true, ..Default::default() },
+                        seen,
+                    );
                 }
+            } else if record.usage.is_some() && active.degraded {
+                app.log_ignored_degraded_login(num, email, &seen);
             }
             return (record, seen);
         }
         forced = Some(record);
+        sent = true;
     }
-    let defer = |forced: Option<FetchRecord>| forced.unwrap_or_else(|| FetchRecord::sentinel(SENTINEL_TOKEN_EXPIRED));
+    let defer = |forced: Option<FetchRecord>, sent: bool| {
+        forced.unwrap_or_else(|| FetchRecord {
+            sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()),
+            sent,
+            ..Default::default()
+        })
+    };
     if active.degraded {
         // The bytes may be a stale generation: never spend their grant.
         return (forced.unwrap_or_else(|| FetchRecord::sentinel(SENTINEL_KEYCHAIN_UNAVAILABLE)), seen);
@@ -265,12 +292,17 @@ fn fetch_active(
             let record = try_fetch(app, num, email, &working, false);
             (record, working)
         }
-        ActiveRefresh::Defer => (defer(forced), seen),
+        ActiveRefresh::Defer => (defer(forced, sent), seen),
         ActiveRefresh::KeychainUnavailable => {
             (forced.unwrap_or_else(|| FetchRecord::sentinel(SENTINEL_KEYCHAIN_UNAVAILABLE)), seen)
         }
-        ActiveRefresh::Foreign => (FetchRecord::sentinel(SENTINEL_FOREIGN), seen),
-        ActiveRefresh::LiveWriteFailed => (FetchRecord::sentinel(SENTINEL_TOKEN_EXPIRED), seen),
+        ActiveRefresh::Foreign => {
+            (FetchRecord { sentinel: Some(SENTINEL_FOREIGN.into()), sent, ..Default::default() }, seen)
+        }
+        ActiveRefresh::LiveWriteFailed { posted } => (
+            FetchRecord { sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()), sent: sent || posted, ..Default::default() },
+            seen,
+        ),
         ActiveRefresh::Error { kind, struck_fp } => {
             (FetchRecord { error: Some(kind), struck_fp, ..Default::default() }, seen)
         }
@@ -532,6 +564,11 @@ pub fn collect_accounts(
             && stored.get(num).is_some_and(|c| creds::is_access_token_expired(c))
         {
             sentinels.insert(num.clone(), SENTINEL_TOKEN_EXPIRED.into());
+            if active.as_ref().is_some_and(|a| a.degraded) {
+                if let Some(live) = stored.get(num) {
+                    app.log_ignored_degraded_login(num, &roster.email(num), live);
+                }
+            }
         }
     }
 

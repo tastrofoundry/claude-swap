@@ -1055,8 +1055,11 @@ fn select_best(
     models: &[String],
     view: &UsageView,
 ) -> (Option<String>, &'static str) {
-    let others: Vec<String> =
-        app.switchable_numbers(roster).into_iter().filter(|n| Some(n.as_str()) != current).collect();
+    let others: Vec<String> = app
+        .switchable_numbers(roster)
+        .into_iter()
+        .filter(|n| Some(n.as_str()) != current && !app.login_ended(roster, n))
+        .collect();
     if others.is_empty() {
         return (None, "none");
     }
@@ -1162,26 +1165,36 @@ pub fn switch(
             .ok_or_else(|| Error::Config("No accounts are managed yet".into()))?;
         let mut target = preferred.clone();
         let disabled = roster.disabled(&target);
-        if disabled || !app.account_is_switchable(&roster, &target) {
+        let target_switchable = app.account_is_switchable(&roster, &target);
+        let target_ended = app.login_ended(&roster, &target);
+        if disabled || !target_switchable || target_ended {
             if disabled {
                 skip_note(&target, "disabled", "", &mut warnings);
+            } else if target_switchable {
+                skip_note(&target, &format!("login ended, sign in again with cswap login {target}"), "", &mut warnings);
             } else {
                 skip_note(&target, "no stored credentials/config", &readd_hint(&target), &mut warnings);
             }
-            let fallback = sequence
-                .iter()
-                .find(|n| **n != preferred && !roster.disabled(n) && app.account_is_switchable(&roster, n));
+            let fallback = sequence.iter().find(|n| {
+                **n != preferred
+                    && !roster.disabled(n)
+                    && app.account_is_switchable(&roster, n)
+                    && !app.login_ended(&roster, n)
+            });
             target = match fallback {
                 Some(n) => n.clone(),
-                None if sequence.iter().any(|n| app.account_is_switchable(&roster, n)) => {
+                None if sequence
+                    .iter()
+                    .any(|n| app.account_is_switchable(&roster, n) && !app.login_ended(&roster, n)) =>
+                {
                     return Err(Error::Config(
                         "No accounts remain in rotation. Re-enable one with: cswap enable <num|email>".into(),
                     ))
                 }
                 None => {
                     return Err(Error::Config(
-                        "No managed accounts have valid stored credentials/config. Re-add a slot with: \
-                         cswap add --slot <number>"
+                        "No managed accounts have valid stored credentials/config. Sign in to a slot again \
+                         with: cswap login <number>"
                             .into(),
                     ))
                 }
@@ -1320,6 +1333,15 @@ pub fn switch(
         }
         if !app.account_is_switchable(&roster, candidate) {
             skip_note(candidate, "no stored credentials/config", &readd_hint(candidate), &mut warnings);
+            continue;
+        }
+        if app.login_ended(&roster, candidate) {
+            skip_note(
+                candidate,
+                &format!("login ended, sign in again with cswap login {candidate}"),
+                "",
+                &mut warnings,
+            );
             continue;
         }
         if strategy == Some("next-available") && view.headroom(candidate, models).is_some_and(|h| h <= 0.0) {

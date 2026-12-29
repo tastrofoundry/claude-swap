@@ -707,12 +707,19 @@ impl<'a> Engine<'a> {
         poll_due || (stale && (entry.next_poll_at.is_none() || overslept))
     }
 
-    /// The stalest candidate whose read is due.
-    fn due_candidate(pool: &[String], entries: &HashMap<String, UsageEntry>, now: f64) -> Option<String> {
-        pool.iter()
+    /// Every due candidate, least recently attempted or measured first.
+    /// A row at its hourly attempt cap is skipped: reserve would refuse it.
+    fn due_candidates(pool: &[String], entries: &HashMap<String, UsageEntry>, now: f64) -> Vec<String> {
+        let mut due: Vec<(f64, String)> = pool
+            .iter()
             .filter_map(|n| {
                 let entry = entries.get(n).cloned().unwrap_or_default();
-                if entry.sentinel.is_some() || entry.token_dead(None) || entry.in_backoff(now) || entry.held(now) {
+                if entry.sentinel.is_some()
+                    || entry.attempts_in_window >= crate::usage_store::ATTEMPTS_PER_HOUR_MAX
+                    || entry.token_dead(None)
+                    || entry.in_backoff(now)
+                    || entry.held(now)
+                {
                     return None;
                 }
                 if entry.exists && !Self::due(&entry, now) {
@@ -721,12 +728,13 @@ impl<'a> Engine<'a> {
                 let last = entry.fetched_at.unwrap_or(0.0).max(entry.last_attempt_at.unwrap_or(0.0));
                 Some((last, n.clone()))
             })
-            .min_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)))
-            .map(|(_, n)| n)
+            .collect();
+        due.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal).then_with(|| a.1.cmp(&b.1)));
+        due.into_iter().map(|(_, n)| n).collect()
     }
 
-    /// The baseline read of a tick: the active account when due plus one
-    /// stale alternate, escalating to every candidate only when a decision
+    /// The baseline read of a tick: the active account when due plus every
+    /// due alternate, escalating to every candidate only when a decision
     /// is close.
     fn collect_scheduled(
         &self,
@@ -739,15 +747,19 @@ impl<'a> Engine<'a> {
         let now = pre.taken_at;
         let mut nominated: HashSet<String> = HashSet::from([current.to_string()]);
         if self.idle_hold_since.is_none_or(|t| now - t > IDLE_HOLD_MAX_S) {
-            let alternate = Self::due_candidate(candidates, &pre.entries, now).or_else(|| {
+            let mut due = Self::due_candidates(candidates, &pre.entries, now);
+            if due.is_empty() {
+                // Disabled accounts are never ranked; one is polled per
+                // tick, and only when no switchable candidate is due, for
+                // the store-only display surfaces.
                 let disabled: Vec<String> = roster
                     .numbers()
                     .into_iter()
                     .filter(|n| n != current && roster.disabled(n) && !quarantined.contains(n))
                     .collect();
-                Self::due_candidate(&disabled, &pre.entries, now)
-            });
-            nominated.extend(alternate);
+                due = Self::due_candidates(&disabled, &pre.entries, now).into_iter().take(1).collect();
+            }
+            nominated.extend(due);
         }
         let collected = self.fetch(roster, nominated, ReserveMode::Scheduled);
         let now = collected.taken_at;
@@ -1118,7 +1130,7 @@ impl<'a> Engine<'a> {
                 _,
                 Some(
                     kind @ ("store-unmirrored" | "invalid_client" | "stash-unreadable" | "stash-write-failed"
-                    | "consume-busy"),
+                    | "foreign-lineage" | "consume-busy"),
                 ),
             ) => kind.into(),
             _ => "transient".into(),
@@ -1320,9 +1332,9 @@ impl<'a> Engine<'a> {
         self.absorb_limit_hits(&roster, &current, &state, now);
 
         let switchable = self.app.switchable_numbers(&roster);
-        let candidates: Vec<String> =
+        let mut candidates: Vec<String> =
             switchable.iter().filter(|n| **n != current && !quarantined.contains(*n)).cloned().collect();
-        let oauth_c: Vec<String> = candidates.iter().filter(|n| !roster.is_api_key(n)).cloned().collect();
+        let mut oauth_c: Vec<String> = candidates.iter().filter(|n| !roster.is_api_key(n)).cloned().collect();
         let apikey_c: Vec<String> = if self.settings.include_api_key_accounts {
             candidates.iter().filter(|n| roster.is_api_key(n)).cloned().collect()
         } else {
@@ -1330,8 +1342,19 @@ impl<'a> Engine<'a> {
         };
 
         let mut collected = self.collect_scheduled(&roster, &current, &oauth_c, &quarantined);
+        // An ended login is no target. The live one is not judged by its
+        // copy. Ended logins are still polled above: a poll takes over one
+        // renewed in a session, which is why this is asked only now.
+        let ended = self.app.ended_login_numbers(&roster);
+        oauth_c.retain(|n| !ended.contains(n));
+        candidates.retain(|n| !ended.contains(n));
         let (mut decisions, mut readings) = self.readings(&roster, &collected);
-        self.active_next_poll = collected.entry(&current).next_poll_at;
+        // At its hourly cap the row cannot be fetched, so its past plan
+        // would hold every sleep at the floor.
+        let active_entry = collected.entry(&current);
+        self.active_next_poll = active_entry
+            .next_poll_at
+            .filter(|_| active_entry.attempts_in_window < crate::usage_store::ATTEMPTS_PER_HOUR_MAX);
         let current_lines = self.lines_for(&roster, &current);
 
         // The poll event: raw percentages for every managed slot.
@@ -1584,7 +1607,11 @@ impl<'a> Engine<'a> {
         let left = (active.headroom, active.recovery_ts(true, decided_now));
         let mut transient = false;
         let mut systemic: Option<&'static str> = None;
-        const SYSTEMIC: [(&str, &str); 5] = [
+        // Freshen refusals that are not network trouble, most actionable
+        // first. The tick reports only one of them, and the order decides
+        // which, because reporting the wrong one is how a cause needing a
+        // human hides behind one that clears itself.
+        const SYSTEMIC: [(&str, &str); 6] = [
             ("store-unmirrored", "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or run cswap from a normal shell"),
             ("invalid_client", "cswap's OAuth client was rejected — systemic, not this account"),
             (
@@ -1595,6 +1622,11 @@ impl<'a> Engine<'a> {
             (
                 "stash-write-failed",
                 "a set-aside refreshed login could not be written back; fix the storage failure, then retry",
+            ),
+            (
+                "foreign-lineage",
+                "a slot's stored login is confirmed another account's: log in to that slot's account, then run \
+                 `cswap add --slot` with its number",
             ),
             ("consume-busy", "another cswap surface holds the slot — retries next pass"),
         ];
@@ -1918,6 +1950,7 @@ mod tests {
             paths,
             verdicts: std::sync::Mutex::new(HashMap::new()),
             session_login_looks: std::sync::Mutex::new(HashMap::new()),
+            ignored_logins: Default::default(),
         }
     }
 
@@ -2233,6 +2266,38 @@ mod tests {
         let roster = roster_slot_two();
         let outcome = crate::oauth::RefreshOutcome::failed("stash-write-failed");
         assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "stash-write-failed");
+    }
+
+    #[test]
+    fn every_due_candidate_is_polled_stalest_first_and_a_capped_row_is_skipped() {
+        let now = 1_000_000.0;
+        let due_entry = |last: f64, attempts: usize| UsageEntry {
+            fetched_at: Some(last),
+            next_poll_at: Some(now - 1.0),
+            attempts_in_window: attempts,
+            exists: true,
+            ..Default::default()
+        };
+        let entries =
+            HashMap::from([("2".to_string(), due_entry(now - 100.0, 0)), ("3".to_string(), due_entry(now - 300.0, 0))]);
+        let pool = vec!["2".to_string(), "3".to_string()];
+        assert_eq!(Engine::due_candidates(&pool, &entries, now), vec!["3".to_string(), "2".to_string()]);
+        // At the hourly cap reserve would refuse the row, so no poll is spent on it.
+        let capped = HashMap::from([
+            ("2".to_string(), due_entry(now - 100.0, 0)),
+            ("3".to_string(), due_entry(now - 300.0, crate::usage_store::ATTEMPTS_PER_HOUR_MAX)),
+        ]);
+        assert_eq!(Engine::due_candidates(&pool, &capped, now), vec!["2".to_string()]);
+    }
+
+    #[test]
+    fn a_login_of_another_account_is_not_reported_as_network_trouble() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut engine = engine_with(&app, "best");
+        let roster = roster_slot_two();
+        let outcome = crate::oauth::RefreshOutcome::failed("foreign-lineage");
+        assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "foreign-lineage");
     }
 
     #[test]
