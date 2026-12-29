@@ -939,7 +939,7 @@ fn two_read_accounts() -> TwoRead {
     sb.ok(&["list", "--json"]);
     let tail = |pct: u32, at: i64, left: &str| format!(" {pct}%   resets {:<12}  in {left}", clock(at));
     // Thirty cells, the tick of the 90% line at index 27.
-    let bar = |pct: usize| format!("{}{}┃░░", "█".repeat(pct * 30 / 100), "░".repeat(27 - pct * 30 / 100));
+    let bar = |pct: usize| format!("{}{}┃──", "━".repeat(pct * 30 / 100), "─".repeat(27 - pct * 30 / 100));
     let plain = |pct: u32| [format!("5h: {}", tail(pct, five, "1h 59m")), format!("7d: {}", tail(10, seven, "2d 23h"))];
     let bars = |pct: u32| {
         [
@@ -963,13 +963,13 @@ fn a_terminal_gets_usage_bars_and_a_pipe_the_plain_layout() {
     // Colour forced onto a pipe is still the plain layout.
     let forced = stdout(&sb.command().env_remove("NO_COLOR").env("FORCE_COLOR", "1").arg("list").output().unwrap());
     assert!(forced.contains("\x1b[1mAccounts:\x1b[0m\n  1: alice@example.com "), "{forced}");
-    assert!(!forced.contains('█'), "{forced}");
+    assert!(!forced.contains('━'), "{forced}");
 
     // A terminal: a bar per window, and no escapes while colour is off.
     let expected = listing("  1  alice@example.com  · Max 5x", "  2  bob@example.com  [ACTIVE]  · Max 5x", &bars);
     assert_eq!(on_terminal(&sb, 100, &["list"]), expected);
     assert_eq!(on_terminal(&sb, 100, &["list", "--cached"]), expected);
-    assert!(expected.contains("├ 5h: ███████████████░░░░░░░░░░░░┃░░  50%   resets "), "{expected}");
+    assert!(expected.contains("├ 5h: ━━━━━━━━━━━━━━━────────────┃──  50%   resets "), "{expected}");
 }
 
 #[test]
@@ -981,7 +981,7 @@ fn a_window_too_narrow_for_the_bars_gets_the_plain_layout() {
         assert_eq!(on_terminal(&sb, columns, &["list", "--cached"]), piped, "{columns}");
     }
     let narrow = on_terminal(&sb, 59, &["list", "--cached"]);
-    assert!(narrow.contains("     ├ 5h: ██░░░░░░░┃  20%   resets "), "{narrow}");
+    assert!(narrow.contains("     ├ 5h: ━━───────┃  20%   resets "), "{narrow}");
     assert!(narrow.lines().all(|line| line.chars().count() <= 59), "{narrow}");
     // An unusable COLUMNS falls back to 100 when there is no window to ask.
     assert_eq!(on_terminal(&sb, 0, &["list", "--cached"]), on_terminal(&sb, 100, &["list", "--cached"]));
@@ -995,7 +995,7 @@ fn status_draws_bars_on_a_terminal() {
     assert_eq!(on_terminal(&sb, 100, &["status"]), format!("{head}  ├ {}\n  └ {}\n", bars[1][0], bars[1][1]));
     // Its rows start three columns earlier than the list's, so it keeps its
     // bars in a window that much narrower.
-    assert!(on_terminal(&sb, 56, &["status", "--cached"]).contains("  ├ 5h: █████░░░░┃  50%"));
+    assert!(on_terminal(&sb, 56, &["status", "--cached"]).contains("  ├ 5h: ━━━━━────┃  50%"));
     assert_eq!(on_terminal(&sb, 55, &["status", "--cached"]), sb.ok(&["status", "--cached"]));
     // Nothing to draw bars for.
     let empty = Sandbox::new("linux");
@@ -1012,28 +1012,74 @@ fn bar_colours_follow_the_terminal_and_the_theme() {
         stdout(&cmd.args(["list", "--cached"]).output().unwrap())
     };
     let truecolor = run(&[("COLORTERM", "truecolor"), ("TERM", "xterm-256color")]);
-    assert!(truecolor.contains("\x1b[38;2;135;175;135m█\x1b[0m\x1b[38;2;58;58;58m░\x1b[0m"), "{truecolor}");
-    assert!(truecolor.contains("\x1b[38;2;215;175;95m┃\x1b[0m\x1b[38;2;58;58;58m░\x1b[0m\x1b[38;2;58;58;58m░\x1b[0m \x1b[38;2;135;175;135m 20%\x1b[0m"), "{truecolor}");
+    assert!(truecolor.contains("\x1b[38;2;135;175;135m━\x1b[0m\x1b[38;2;58;58;58m─\x1b[0m"), "{truecolor}");
+    assert!(truecolor.contains("\x1b[38;2;215;175;95m┃\x1b[0m\x1b[38;2;58;58;58m─\x1b[0m\x1b[38;2;58;58;58m─\x1b[0m \x1b[38;2;135;175;135m 20%\x1b[0m"), "{truecolor}");
     assert!(truecolor.contains("  \x1b[1;38;2;20;20;20;48;2;215;135;95m ACTIVE \x1b[0m"), "{truecolor}");
     assert!(truecolor.contains("\x1b[38;2;215;135;95mMax 5x\x1b[0m"), "{truecolor}");
-    assert!(run(&[("TERM", "xterm-256color")]).contains("\x1b[38;5;108m█\x1b[0m\x1b[38;5;237m░\x1b[0m"));
+    assert!(run(&[("TERM", "xterm-256color")]).contains("\x1b[38;5;108m━\x1b[0m\x1b[38;5;237m─\x1b[0m"));
     // Sixteen colours get the named ones.
     let basic = run(&[("TERM", "xterm")]);
     assert!(
-        basic.contains("\x1b[32m█\x1b[0m\x1b[90m░\x1b[0m") && basic.contains("\x1b[1;30;45m ACTIVE \x1b[0m"),
+        basic.contains("\x1b[32m━\x1b[0m\x1b[90m─\x1b[0m") && basic.contains("\x1b[1;30;45m ACTIVE \x1b[0m"),
         "{basic}"
     );
     // A terminal that takes no styling keeps the layout.
     let dumb = run(&[("TERM", "dumb"), ("COLORTERM", "truecolor")]);
-    let rows: Vec<&str> = dumb.lines().filter(|line| line.contains('█')).collect();
+    let rows: Vec<&str> = dumb.lines().filter(|line| line.contains('━')).collect();
     assert_eq!(rows.len(), 4, "{dumb}");
     assert!(rows.iter().all(|row| !row.contains('\x1b')), "{dumb}");
     assert!(dumb.contains("  2  bob@example.com   ACTIVE   · Max 5x"), "{dumb}");
 
     sb.ok(&["config", "set", "ui.theme", "light"]);
     let light = run(&[("COLORTERM", "24bit")]);
-    assert!(light.contains("\x1b[38;2;61;107;61m█\x1b[0m\x1b[38;2;206;199;186m░\x1b[0m"), "{light}");
-    assert!(run(&[("TERM", "xterm-16color")]).contains("\x1b[32m█\x1b[0m"));
+    assert!(light.contains("\x1b[38;2;61;107;61m━\x1b[0m\x1b[38;2;206;199;186m─\x1b[0m"), "{light}");
+    assert!(run(&[("TERM", "xterm-16color")]).contains("\x1b[32m━\x1b[0m"));
+}
+
+#[test]
+fn auto_theme_paints_the_track_for_the_terminal_background() {
+    // The regression behind the block-bar restyle: with the default
+    // `ui.theme=auto` on a light terminal, the empty track must come
+    // from the light palette, not the dark palette's near-black — on the
+    // thin line bar. Captured streams can't answer OSC 11, so the
+    // debug seam stands in for the detected background.
+    let TwoRead { sb, .. } = two_read_accounts();
+    let run = |env: &[(&str, &str)]| -> String {
+        let mut cmd = sb.command();
+        cmd.env_remove("NO_COLOR")
+            .env_remove("CSWAP_TEST_BG")
+            .env("FORCE_COLOR", "1")
+            .env("CSWAP_TEST_TTY", "1")
+            .env("COLUMNS", "100")
+            .env("COLORTERM", "truecolor")
+            .env("TERM", "xterm-256color");
+        cmd.envs(env.iter().copied());
+        stdout(&cmd.args(["list", "--cached"]).output().unwrap())
+    };
+    let dark_track = "\x1b[38;2;58;58;58m─\x1b[0m";
+    let light_track = "\x1b[38;2;206;199;186m─\x1b[0m";
+    // The sandbox never sets ui.theme: this is the `auto` default.
+    let on_light = run(&[("CSWAP_TEST_BG", "light")]);
+    assert!(on_light.contains("\x1b[38;2;61;107;61m━\x1b[0m") && on_light.contains(light_track), "{on_light}");
+    assert!(!on_light.contains(dark_track), "{on_light}");
+    let on_dark = run(&[("CSWAP_TEST_BG", "dark")]);
+    assert!(on_dark.contains("\x1b[38;2;135;175;135m━\x1b[0m") && on_dark.contains(dark_track), "{on_dark}");
+    assert!(!on_dark.contains(light_track), "{on_dark}");
+    // No detectable background (undetectable here: captured streams):
+    // dark fallback, promptly, and the OSC query itself never leaks
+    // into the output.
+    let unknown = run(&[]);
+    assert!(unknown.contains(dark_track) && !unknown.contains("\x1b]11"), "{unknown}");
+    // Explicit themes never follow the detected background.
+    sb.ok(&["config", "set", "ui.theme", "dark"]);
+    assert!(run(&[("CSWAP_TEST_BG", "light")]).contains(dark_track));
+    sb.ok(&["config", "set", "ui.theme", "light"]);
+    assert!(run(&[("CSWAP_TEST_BG", "dark")]).contains(light_track));
+    // Machine-readable output stays clean under `auto`.
+    sb.ok(&["config", "set", "ui.theme", "auto"]);
+    let json = sb.json(&["list", "--json"]);
+    assert_eq!(json["accounts"].as_array().map(Vec::len), Some(2), "{json}");
+    assert!(!sb.ok(&["list", "--json"]).contains("\x1b]11"));
 }
 
 #[test]
@@ -1049,15 +1095,15 @@ fn bars_read_at_the_extremes_without_colour() {
     let extent = |figure: &str| -> (f64, usize) {
         let line = out
             .lines()
-            .find(|l| l.contains(figure) && l.chars().any(|c| "█▌░".contains(c)))
+            .find(|l| l.contains(figure) && l.chars().any(|c| "━╸─".contains(c)))
             .unwrap_or_else(|| panic!("no bar row with {figure} in:\n{out}"));
-        let cells: Vec<char> = line.chars().filter(|c| "█▌░┃".contains(*c)).collect();
+        let cells: Vec<char> = line.chars().filter(|c| "━╸─┃".contains(*c)).collect();
         (
             cells
                 .iter()
                 .map(|c| match c {
-                    '█' => 1.0,
-                    '▌' => 0.5,
+                    '━' => 1.0,
+                    '╸' => 0.5,
                     _ => 0.0,
                 })
                 .sum(),
@@ -1144,7 +1190,7 @@ fn usable_first_orders_accounts_by_when_they_can_be_used() {
     assert_eq!(header_of(&drawn, "three@"), "  3  three@example.com  [ACTIVE]  · Max 5x  · usable in 40m");
     assert_eq!(header_of(&drawn, "one@"), "  1  one@example.com  · Max 5x  · usable in 1d 0h");
     assert_eq!(header_of(&drawn, "two@"), "  2  two@example.com  · Max 5x");
-    assert!(drawn.contains("     └ 7d: ███"), "{drawn}");
+    assert!(drawn.contains("     └ 7d: ━━━"), "{drawn}");
     let unsorted = on_terminal(&sb, 100, &["list"]);
     assert_eq!(listed(&unsorted), roster_order);
     assert!(!unsorted.contains("usable in"), "{unsorted}");
@@ -1212,7 +1258,7 @@ fn a_reported_limit_blocks_an_account_its_usage_reading_calls_usable() {
     let drawn = on_terminal(&sb, 100, &["list", "--cached", "--usable-first"]);
     assert_eq!(listed(&drawn), ["two@example.com", "three@example.com", "one@example.com"]);
     let rows: Vec<&str> = drawn.lines().skip_while(|line| !line.contains("one@")).skip(1).take(2).collect();
-    assert!(rows[0].starts_with("     ├ 7d:    ███") && rows[0].contains("┃█▌  99%   resets "), "{drawn}");
+    assert!(rows[0].starts_with("     ├ 7d:    ━━━") && rows[0].contains("┃━╸  99%   resets "), "{drawn}");
     assert!(rows[1].starts_with("     └ limit: weekly limit hit  ") && rows[1].ends_with("  in 1d 23h"), "{drawn}");
     let column = |row: &str| row.find("resets ").map(|at| row[..at].chars().count());
     assert_eq!(column(rows[0]), column(rows[1]), "{drawn}");

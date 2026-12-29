@@ -1010,11 +1010,23 @@ fn usage_error(u: Usage) -> Error {
     Error::Validation(u.0)
 }
 
+/// Resolve `ui.theme` once, before dispatch, mirroring upstream's CLI:
+/// `auto` probes the terminal background only for invocations where that
+/// is safe (never for `run`/`rc`, `--json`, pipes or colourless output),
+/// and a theme failure must never block a command.
+fn apply_cli_theme(argv: &[String]) {
+    let probe = crate::appearance::cli_should_probe(argv, style::color_enabled());
+    let root = crate::paths::backup_root(crate::platform::Platform::detect());
+    let setting = settings::Settings::load(&root).get_string("ui.theme");
+    style::set_theme(crate::appearance::cli_theme(&setting, probe).name());
+}
+
 /// Run the CLI and return the process exit code.
 pub fn main(argv: Vec<String>) -> i32 {
     if let Some(code) = crate::pin::dispatch(&argv) {
         return code;
     }
+    apply_cli_theme(&argv);
     let Some(first) = argv.first() else {
         // Bare `cswap`: the dashboard on a terminal, a usage error otherwise.
         if style::stdout_is_tty() && style::stdin_is_tty() {

@@ -20,7 +20,6 @@ use crate::roster::Roster;
 use crate::session;
 use crate::settings::Settings;
 use crate::store::{ActiveCredentials, CredentialStore, CLAUDE_CODE_KEYCHAIN_SERVICE};
-use crate::style;
 use crate::usage_store::{Identities, UsageStore};
 
 /// The account Claude Code is signed in as, per `oauthAccount`.
@@ -69,8 +68,10 @@ impl App {
         } else if debug {
             log::init(&std::env::temp_dir().join("cswap-debug.log"), true);
         }
+        // The theme is resolved once in `cli::main` (probing the terminal
+        // background for `auto` only when the invocation allows it), so
+        // constructing an App never touches the tty.
         let settings = Settings::load(&root);
-        style::set_theme(&settings.get_string("ui.theme"));
         let store = CredentialStore::new(platform, data.clone(), keychain::system_keychain());
         let usage = UsageStore::new(&data.cache_dir);
         Ok(App {
