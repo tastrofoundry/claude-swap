@@ -1489,6 +1489,7 @@ mod tests {
             paths,
             verdicts: std::sync::Mutex::new(StdHashMap::new()),
             session_login_looks: std::sync::Mutex::new(StdHashMap::new()),
+            ignored_logins: Default::default(),
         }
     }
 

@@ -257,6 +257,8 @@ fn fetch_active(
                 if refresh::resync_rotated_backup(app, roster, num, email, org_uuid, &seen) == Some(false) {
                     return (FetchRecord::sentinel(SENTINEL_FOREIGN), seen);
                 }
+            } else if record.usage.is_some() && active.degraded {
+                app.log_ignored_degraded_login(num, email, &seen);
             }
             return (record, seen);
         }
@@ -539,6 +541,11 @@ pub fn collect_accounts(
             && stored.get(num).is_some_and(|c| creds::is_access_token_expired(c))
         {
             sentinels.insert(num.clone(), SENTINEL_TOKEN_EXPIRED.into());
+            if active.as_ref().is_some_and(|a| a.degraded) {
+                if let Some(live) = stored.get(num) {
+                    app.log_ignored_degraded_login(num, &roster.email(num), live);
+                }
+            }
         }
     }
 

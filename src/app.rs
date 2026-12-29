@@ -1,7 +1,7 @@
 //! The application context: paths, stores, settings, and the helpers every
 //! command shares.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Mutex;
 use std::time::Instant;
@@ -52,6 +52,9 @@ pub struct App {
     /// memory only: a dashboard repeats its pass every few seconds, and the
     /// look reads a Keychain item and a backup.
     pub session_login_looks: Mutex<HashMap<(String, String), (Instant, bool)>>,
+    /// Fingerprints already logged by
+    /// [`log_ignored_degraded_login`](App::log_ignored_degraded_login).
+    pub ignored_logins: Mutex<HashSet<Option<String>>>,
 }
 
 impl App {
@@ -81,6 +84,7 @@ impl App {
             settings,
             verdicts: Mutex::new(HashMap::new()),
             session_login_looks: Mutex::new(HashMap::new()),
+            ignored_logins: Mutex::new(HashSet::new()),
         })
     }
 
@@ -700,6 +704,44 @@ impl App {
     pub fn fp(credentials: &str) -> String {
         creds::credential_fingerprint(credentials).unwrap_or_default()
     }
+
+    /// Log that a live login which differs from this slot's backup, or
+    /// cannot be compared with it, is not saved because the read of it was
+    /// degraded. Once per login in this process: every pass sees the same
+    /// one until the Keychain answers.
+    ///
+    /// The display cache is enough for a log line and spares a failing
+    /// Keychain another read. Only the fingerprint head is logged, never
+    /// credential material.
+    pub fn log_ignored_degraded_login(&self, num: &str, email: &str, credentials: &str) {
+        let fingerprint = creds::credential_fingerprint(credentials);
+        if self.ignored_logins.lock().map(|seen| seen.contains(&fingerprint)).unwrap_or(false) {
+            return;
+        }
+        // A failed Keychain read would time this pin out and serve the
+        // leftover item.
+        let (backup, unreadable) = if self.store.residual_verdict() == Some(false) {
+            (String::new(), true)
+        } else {
+            self.store.read_backup_cached(num, email)
+        };
+        if !unreadable && fingerprint == creds::credential_fingerprint(&backup) {
+            return;
+        }
+        let first = self
+            .ignored_logins
+            .lock()
+            .map(|mut seen| seen.insert(fingerprint.clone()))
+            .unwrap_or(false);
+        if !first {
+            return;
+        }
+        let head: String = fingerprint.as_deref().unwrap_or("").chars().take(19).collect();
+        log::info(format!(
+            "login: account {num}, {head} not saved: degraded read{}",
+            if unreadable { " (could not be compared with the backup)" } else { "" }
+        ));
+    }
 }
 
 /// Whether this process runs inside a container.
@@ -747,6 +789,7 @@ mod tests {
             paths,
             verdicts: std::sync::Mutex::new(HashMap::new()),
             session_login_looks: std::sync::Mutex::new(HashMap::new()),
+            ignored_logins: Default::default(),
         }
     }
 
@@ -814,5 +857,29 @@ mod tests {
         // An earlier probe found this lineage not to be slot 2's.
         app.set_verdict(app.lineage_key(&roster, "2", "2@x.com", &App::fp(&live)), false);
         assert_eq!(app.stamp_slot(&roster, &live, &reads, Some("1")), None);
+    }
+
+    #[test]
+    fn a_degraded_login_is_logged_once_and_only_when_it_differs_from_the_backup() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.setup_directories().unwrap();
+        let live = login("live", 9_999_999_999_000, None);
+        let backup = login("backup", 9_999_999_999_000, None);
+        app.write_account_credentials("2", "b@example.com", &backup).unwrap();
+
+        // Differs from the backup: remembered (and logged) once.
+        app.log_ignored_degraded_login("2", "b@example.com", &live);
+        app.log_ignored_degraded_login("2", "b@example.com", &live);
+        assert_eq!(app.ignored_logins.lock().unwrap().len(), 1);
+        assert!(app.ignored_logins.lock().unwrap().contains(&creds::credential_fingerprint(&live)));
+
+        // The steady state (live already matches the backup) is not a
+        // detected login: nothing is remembered, so no line is emitted.
+        app.write_account_credentials("2", "b@example.com", &live).unwrap();
+        let other = login("other", 9_999_999_999_000, None);
+        app.write_account_credentials("3", "c@example.com", &other).unwrap();
+        app.log_ignored_degraded_login("3", "c@example.com", &other);
+        assert_eq!(app.ignored_logins.lock().unwrap().len(), 1);
     }
 }

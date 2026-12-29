@@ -1326,6 +1326,7 @@ mod tests {
             paths,
             verdicts: Default::default(),
             session_login_looks: Default::default(),
+            ignored_logins: Default::default(),
         }
     }
 
