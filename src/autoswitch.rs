@@ -2278,10 +2278,8 @@ mod tests {
             exists: true,
             ..Default::default()
         };
-        let entries = HashMap::from([
-            ("2".to_string(), due_entry(now - 100.0, 0)),
-            ("3".to_string(), due_entry(now - 300.0, 0)),
-        ]);
+        let entries =
+            HashMap::from([("2".to_string(), due_entry(now - 100.0, 0)), ("3".to_string(), due_entry(now - 300.0, 0))]);
         let pool = vec!["2".to_string(), "3".to_string()];
         assert_eq!(Engine::due_candidates(&pool, &entries, now), vec!["3".to_string(), "2".to_string()]);
         // At the hourly cap reserve would refuse the row, so no poll is spent on it.

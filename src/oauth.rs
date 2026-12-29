@@ -355,12 +355,9 @@ pub fn refresh(credentials: &str, timeout: Duration, slot: Option<&str>) -> Refr
         let logged = code.as_deref().filter(|c| known.contains(c)).unwrap_or("unrecognised");
         log::info(format!("OAuth refresh for {fp19} rejected: HTTP {} ({logged})", reply.status));
         if matches!(reply.status, 400 | 401 | 403) {
-            match code.as_deref() {
-                Some(kind @ ("invalid_grant" | "invalid_client")) => {
-                    log_failed(started, kind);
-                    return RefreshOutcome::failed(kind);
-                }
-                _ => {}
+            if let Some(kind @ ("invalid_grant" | "invalid_client")) = code.as_deref() {
+                log_failed(started, kind);
+                return RefreshOutcome::failed(kind);
             }
         }
         if reply.status >= 500 {
@@ -539,17 +536,11 @@ mod tests {
     #[test]
     fn a_transient_http_cause_names_only_status_and_sanitised_headers() {
         let cause = |status: u16, retry: Option<&str>, req: Option<&str>| transient_http_cause(status, retry, req);
-        assert_eq!(
-            cause(429, Some("30"), Some("req_abc")),
-            "HTTP 429, retry-after=30, x-request-id=req_abc"
-        );
+        assert_eq!(cause(429, Some("30"), Some("req_abc")), "HTTP 429, retry-after=30, x-request-id=req_abc");
         assert_eq!(cause(500, None, None), "HTTP 500");
         assert_eq!(cause(429, Some(""), Some("")), "HTTP 429");
         // CR/LF dropped (no forged line), an emptied value omitted.
-        assert_eq!(
-            cause(429, Some("\r\n "), Some("req_a\r\nForged: x")),
-            "HTTP 429, x-request-id=req_aForged: x"
-        );
+        assert_eq!(cause(429, Some("\r\n "), Some("req_a\r\nForged: x")), "HTTP 429, x-request-id=req_aForged: x");
         // An HTTP-date keeps its spaces; the comma goes.
         assert_eq!(
             cause(429, Some("Wed, 21 Oct 2015 07:28:00 GMT"), None),

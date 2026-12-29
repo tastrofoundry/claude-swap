@@ -1171,12 +1171,7 @@ pub fn switch(
             if disabled {
                 skip_note(&target, "disabled", "", &mut warnings);
             } else if target_switchable {
-                skip_note(
-                    &target,
-                    &format!("login ended, sign in again with cswap login {target}"),
-                    "",
-                    &mut warnings,
-                );
+                skip_note(&target, &format!("login ended, sign in again with cswap login {target}"), "", &mut warnings);
             } else {
                 skip_note(&target, "no stored credentials/config", &readd_hint(&target), &mut warnings);
             }
@@ -1341,7 +1336,12 @@ pub fn switch(
             continue;
         }
         if app.login_ended(&roster, candidate) {
-            skip_note(candidate, &format!("login ended, sign in again with cswap login {candidate}"), "", &mut warnings);
+            skip_note(
+                candidate,
+                &format!("login ended, sign in again with cswap login {candidate}"),
+                "",
+                &mut warnings,
+            );
             continue;
         }
         if strategy == Some("next-available") && view.headroom(candidate, models).is_some_and(|h| h <= 0.0) {

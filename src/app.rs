@@ -741,11 +741,7 @@ impl App {
         if !unreadable && fingerprint == creds::credential_fingerprint(&backup) {
             return;
         }
-        let first = self
-            .ignored_logins
-            .lock()
-            .map(|mut seen| seen.insert(fingerprint.clone()))
-            .unwrap_or(false);
+        let first = self.ignored_logins.lock().map(|mut seen| seen.insert(fingerprint.clone())).unwrap_or(false);
         if !first {
             return;
         }
@@ -887,11 +883,9 @@ mod tests {
             .to_string()
         };
         let mut roster = Roster::empty();
-        for (num, creds) in [
-            ("1", login("1", 9_999_999_999_000, None)),
-            ("2", with_end("2", -1)),
-            ("3", with_end("3", 4)),
-        ] {
+        for (num, creds) in
+            [("1", login("1", 9_999_999_999_000, None)), ("2", with_end("2", -1)), ("3", with_end("3", 4))]
+        {
             roster.accounts_mut().insert(num.into(), json!({"email": format!("{num}@x.com")}));
             app.write_account_credentials(num, &format!("{num}@x.com"), &creds).unwrap();
         }

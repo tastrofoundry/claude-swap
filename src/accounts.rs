@@ -85,7 +85,15 @@ fn adopt_before_add(app: &App, num: &str, email: &str, org_uuid: &str) -> Result
 /// failed add. `unreadable` means what the key's credential held is unknown,
 /// so the failed add's login stays and the warning says so. `listed` means
 /// the account list still has this email in the slot.
-fn restore_slot_key(app: &App, num: &str, email: &str, credentials: &str, unreadable: bool, config: &str, listed: bool) {
+fn restore_slot_key(
+    app: &App,
+    num: &str,
+    email: &str,
+    credentials: &str,
+    unreadable: bool,
+    config: &str,
+    listed: bool,
+) {
     let outcome: Result<()> = (|| {
         if !credentials.is_empty() && !unreadable && app.store.read_backup(num, email) != credentials {
             app.write_account_credentials(num, email, credentials)?;
@@ -134,6 +142,7 @@ fn restore_slot_key(app: &App, num: &str, email: &str, credentials: &str, unread
 /// under the new slot's key, unless the key was already this account's. An
 /// occupant whose email differs from the new one only in letter case is
 /// refused.
+#[allow(clippy::too_many_arguments)]
 fn store_slot(
     app: &App,
     roster: &mut Roster,

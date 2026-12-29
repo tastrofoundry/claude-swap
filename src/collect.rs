@@ -277,7 +277,11 @@ fn fetch_active(
         sent = true;
     }
     let defer = |forced: Option<FetchRecord>, sent: bool| {
-        forced.unwrap_or_else(|| FetchRecord { sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()), sent, ..Default::default() })
+        forced.unwrap_or_else(|| FetchRecord {
+            sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()),
+            sent,
+            ..Default::default()
+        })
     };
     if active.degraded {
         // The bytes may be a stale generation: never spend their grant.
@@ -292,16 +296,11 @@ fn fetch_active(
         ActiveRefresh::KeychainUnavailable => {
             (forced.unwrap_or_else(|| FetchRecord::sentinel(SENTINEL_KEYCHAIN_UNAVAILABLE)), seen)
         }
-        ActiveRefresh::Foreign => (
-            FetchRecord { sentinel: Some(SENTINEL_FOREIGN.into()), sent, ..Default::default() },
-            seen,
-        ),
+        ActiveRefresh::Foreign => {
+            (FetchRecord { sentinel: Some(SENTINEL_FOREIGN.into()), sent, ..Default::default() }, seen)
+        }
         ActiveRefresh::LiveWriteFailed { posted } => (
-            FetchRecord {
-                sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()),
-                sent: sent || posted,
-                ..Default::default()
-            },
+            FetchRecord { sentinel: Some(SENTINEL_TOKEN_EXPIRED.into()), sent: sent || posted, ..Default::default() },
             seen,
         ),
         ActiveRefresh::Error { kind, struck_fp } => {

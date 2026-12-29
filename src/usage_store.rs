@@ -351,8 +351,8 @@ impl UsageStore {
         let poll_interval_s = f(row, "pollIntervalS");
         let last_attempt_at = f(row, "lastAttemptAt");
         let poll_grace_s = poll_interval_s.unwrap_or(0.0).max(POST_429_MIN_INTERVAL_S);
-        let poll_untried = next_poll_at
-            .is_some_and(|t| now < t + poll_grace_s && last_attempt_at.is_none_or(|a| a < t));
+        let poll_untried =
+            next_poll_at.is_some_and(|t| now < t + poll_grace_s && last_attempt_at.is_none_or(|a| a < t));
         let trust_extended = within_ceiling
             && (consecutive_failures > 0
                 || next_poll_at.is_some_and(|t| now < t)
@@ -511,8 +511,7 @@ impl UsageStore {
                 // takes back the stamp its reserve wrote.
                 if !outcome.sent {
                     let last = f(&row, "lastAttemptAt");
-                    let kept: Vec<f64> =
-                        pruned_attempts(&row, now).into_iter().filter(|t| Some(*t) != last).collect();
+                    let kept: Vec<f64> = pruned_attempts(&row, now).into_iter().filter(|t| Some(*t) != last).collect();
                     row.insert("attempts".into(), json!(kept));
                 }
             } else {
@@ -952,9 +951,7 @@ mod tests {
         ]);
         let due = now + 600.0;
         for num in ["1", "2"] {
-            let claims = store
-                .reserve(&[num.to_string()], &ids2, ReserveMode::OnDemand, &HashSet::new(), now)
-                .unwrap();
+            let claims = store.reserve(&[num.to_string()], &ids2, ReserveMode::OnDemand, &HashSet::new(), now).unwrap();
             let outcomes = HashMap::from([(num.to_string(), FetchRecord::ok(Some(usage(40.0))))]);
             let plans = HashMap::from([(num.to_string(), (due, 600.0))]);
             store.record(&outcomes, &ids2, &claims, &plans, now).unwrap();
@@ -971,10 +968,7 @@ mod tests {
         assert_eq!(entries["1"].decision(after), Decision::Usage(usage(40.0)));
         assert_eq!(entries["2"].decision(after), Decision::Unknown);
         // Nor does an untried poll outlive one poll interval past its due time.
-        assert_eq!(
-            store.entries(&ids2, &[], due + 599.0)["1"].decision(due + 599.0),
-            Decision::Usage(usage(40.0))
-        );
+        assert_eq!(store.entries(&ids2, &[], due + 599.0)["1"].decision(due + 599.0), Decision::Usage(usage(40.0)));
         assert_eq!(store.entries(&ids2, &[], due + 601.0)["1"].decision(due + 601.0), Decision::Unknown);
     }
 
