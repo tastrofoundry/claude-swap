@@ -63,6 +63,249 @@ fn confirm_move(roster: &Roster, old: Option<&str>, num: &str) -> bool {
     matches!(answer.to_lowercase().as_str(), "y" | "yes")
 }
 
+/// Advance a slot's backup to its session profile's generation before an
+/// add replaces that backup. The caller holds the roster lock and has passed
+/// `ensure_no_live_session` for the slot. The write below drops the profile's
+/// login, so a generation rotated inside the profile is captured first or
+/// the add is refused.
+fn adopt_before_add(app: &App, num: &str, email: &str, org_uuid: &str) -> Result<()> {
+    if session::adopt_session_credential_locked(app, num, email, org_uuid, None).is_none()
+        && session::profile_ahead(app, num, email, org_uuid).is_some()
+    {
+        return Err(Error::Session(format!(
+            "Account-{num} ({email}) has a session profile whose credential has rotated past the stored backup, \
+             and it could not be adopted into the backup. Nothing was changed. Run 'cswap run {num}' once and \
+             exit, or sign the account in again with 'cswap login {num}', then retry the add."
+        )));
+    }
+    Ok(())
+}
+
+/// Best-effort: put a slot key's backups back to what they were before a
+/// failed add. `unreadable` means what the key's credential held is unknown,
+/// so the failed add's login stays and the warning says so. `listed` means
+/// the account list still has this email in the slot.
+fn restore_slot_key(app: &App, num: &str, email: &str, credentials: &str, unreadable: bool, config: &str, listed: bool) {
+    let outcome: Result<()> = (|| {
+        if !credentials.is_empty() && !unreadable && app.store.read_backup(num, email) != credentials {
+            app.write_account_credentials(num, email, credentials)?;
+            // The write kept the failed add's login as the previous one.
+            app.store.delete_previous_backup(num, email);
+        }
+        if !config.is_empty() {
+            if app.read_config_backup(num, email) != config {
+                app.write_config_backup(num, email, config)?;
+            }
+        } else {
+            app.delete_config_backup(num, email);
+        }
+        if unreadable {
+            // Not deleted: it may be the login the key held before.
+            return Err(Error::CredentialRead(
+                "its credential was unreadable before the add, so the new login was left in place".into(),
+            ));
+        }
+        if credentials.is_empty() {
+            // Strict: the plain delete only logs a failure.
+            app.store.delete_backup_strict(num, email)?;
+        }
+        Ok(())
+    })();
+    if let Err(e) = outcome {
+        log::error(format!("Could not restore slot {num} ({email}): {e}"));
+        if listed {
+            style::warning(&format!(
+                "Account-{num} ({email}) may hold the login of the failed add; sign in to it again with \
+                 `cswap login {num}`."
+            ));
+        } else {
+            style::warning(&format!("The add failed, and a leftover backup of slot {num} could not be removed."));
+        }
+    }
+}
+
+/// Put an account into slot `num`, then drop what that replaces. The caller
+/// holds the roster lock.
+///
+/// `roster` is the account list read under that lock, `displace` the
+/// `(email, organizationUuid)` of another account that holds the slot,
+/// `migrate_from` the account's old slot. Nothing of either is removed until
+/// the roster names the new slot: a failure before that puts back what stood
+/// under the new slot's key, unless the key was already this account's. An
+/// occupant whose email differs from the new one only in letter case is
+/// refused.
+fn store_slot(
+    app: &App,
+    roster: &mut Roster,
+    num: &str,
+    record: Object,
+    credentials: &str,
+    config: &str,
+    displace: Option<(String, String)>,
+    migrate_from: Option<String>,
+) -> Result<()> {
+    let email = jsonio::get_str(&record, "email").to_string();
+    let org_uuid = jsonio::get_str(&record, "organizationUuid").to_string();
+    // One file name where the file system ignores case, so removing the
+    // occupant's files would remove the new ones.
+    if let Some((d_email, _)) = &displace {
+        if *d_email != email && d_email.to_lowercase() == email.to_lowercase() {
+            return Err(Error::Config(format!(
+                "Slot {num} holds {d_email}, which differs from {email} only in letter case, so the two can \
+                 share their files. Nothing was changed. Remove that account first (`cswap remove {num}`), \
+                 then run this again."
+            )));
+        }
+    }
+    let mut leaving: Vec<(String, String)> = Vec::new();
+    if let Some((d_email, _)) = &displace {
+        leaving.push((num.to_string(), d_email.clone()));
+    }
+    if let Some(old) = &migrate_from {
+        leaving.push((old.clone(), roster.email(old)));
+    }
+    for (old_num, old_email) in &leaving {
+        session::ensure_no_live_session(&app.paths, old_num, old_email, "the add")?;
+    }
+    // Backups are keyed by (slot, email): an occupant with the same email in
+    // another organization has the new login's key.
+    let shared_key = displace.as_ref().is_some_and(|(d_email, _)| *d_email == email);
+    // The session profile's name is not unique per email, also where the file
+    // system ignores case, and the write drops the login in it.
+    if let Some((d_email, d_org)) = &displace {
+        let a = session::session_dir(&app.paths, num, d_email).to_string_lossy().to_lowercase();
+        let b = session::session_dir(&app.paths, num, &email).to_string_lossy().to_lowercase();
+        if a == b {
+            adopt_before_add(app, num, d_email, d_org)?;
+        }
+    }
+
+    let before = roster.account(num).cloned();
+    // The account's own slot is never put back, so nothing of it is read.
+    let own_slot = before.is_some() && displace.is_none();
+    let (previous, unreadable, previous_config) = if own_slot {
+        (String::new(), false, String::new())
+    } else {
+        let (prev, mut unread) = app.store.read_backup_ex(num, &email);
+        let prev_config = match fsutil::read_optional_string(&app.paths.config_backup(num, &email)) {
+            Ok(v) => v.unwrap_or_default(),
+            Err(_) => {
+                // Under any other key it is a leftover that no account names.
+                unread = unread || shared_key;
+                String::new()
+            }
+        };
+        (prev, unread, prev_config)
+    };
+    if unreadable && shared_key {
+        return Err(Error::Config(format!(
+            "Account-{num}'s stored credential or config could not be read (keychain unavailable?), so it \
+             could not be put back if this add failed. Nothing was changed."
+        )));
+    }
+
+    for (old_num, _) in &leaving {
+        roster.accounts_mut().remove(old_num);
+    }
+    let gone: Vec<i64> = leaving.iter().filter_map(|(n, _)| n.parse::<i64>().ok()).collect();
+    let mut seq: Vec<i64> = roster.sequence().into_iter().filter(|n| !gone.contains(n)).collect();
+    if let Ok(n) = num.parse::<i64>() {
+        if !seq.contains(&n) {
+            seq.push(n);
+        }
+    }
+    roster.set_sequence(seq);
+    roster.accounts_mut().insert(num.to_string(), Value::Object(record.clone()));
+    let record_value = Value::Object(record);
+
+    let mut publishing = false;
+    let mut step_err: Option<Error> = None;
+    if let Err(e) = app.write_account_credentials(num, &email, credentials) {
+        step_err = Some(e);
+    } else if let Err(e) = app.write_config_backup(num, &email, config) {
+        step_err = Some(e);
+    } else {
+        publishing = true;
+        if let Err(e) = app.save_roster(roster) {
+            step_err = Some(e);
+        }
+    }
+    if let Some(e) = step_err {
+        // Until the list write starts, the list cannot name the new login. A
+        // failure after it may have, and then the new files must stay. So
+        // must they when the list cannot be read back.
+        let mut row = before;
+        let mut keep_new = false;
+        if publishing {
+            match app.roster() {
+                Ok(reread) => {
+                    row = reread.as_ref().and_then(|r| r.account(num).cloned());
+                    keep_new = row.as_ref().is_some_and(|o| Value::Object(o.clone()) == record_value);
+                }
+                Err(re) => {
+                    keep_new = true;
+                    log::error(format!(
+                        "Account list unreadable after a failed add, so slot {num} keeps the new login's files: \
+                         {re}"
+                    ));
+                    style::warning(&format!(
+                        "The add failed and the account list could not be read back, so check which account \
+                         slot {num} names before you use it."
+                    ));
+                }
+            }
+        }
+        // An account's own slot keeps the new login: the write has dropped or
+        // staled a session's rotated one, so the old backup may be spent.
+        if !keep_new && !own_slot {
+            let listed = row.as_ref().is_some_and(|o| jsonio::get_str(o, "email") == email);
+            restore_slot_key(app, num, &email, &previous, unreadable, &previous_config, listed);
+        }
+        return Err(e);
+    }
+
+    // The roster no longer names what left, so a file that stays behind is a
+    // stale one, never a wrong read.
+    for (old_num, old_email) in &leaving {
+        let cleanup: Result<()> = if old_num == num && old_email == &email {
+            // The files are the new login's now.
+            app.store.delete_previous_backup(num, &email);
+            // `run` reuses a profile without the lock.
+            session::ensure_no_live_session(&app.paths, num, &email, "the add").inspect(|()| {
+                session::delete_session_profile(&app.store, &session::session_dir(&app.paths, num, &email));
+            })
+        } else {
+            app.delete_account_files(old_num, old_email, "the operation")
+        };
+        if let Err(e) = cleanup {
+            // A refusal can go on past its first line about what is running.
+            let why = e.to_string();
+            let why = why.lines().next().unwrap_or("");
+            log::error(format!("Stale backup left under old key {old_num} ({old_email}): {why}"));
+        }
+    }
+    if let Some((d_email, d_org)) = &displace {
+        mappings::prune_account(app, d_email, d_org);
+    }
+    let ids = HashMap::from([(num.to_string(), (email.clone(), org_uuid))]);
+    if let Err(e) = app.usage.clear_dead_token(&ids) {
+        log::error(format!("Could not clear slot {num}'s re-login mark: {e}"));
+        let stored_fp = creds::credential_fingerprint(&app.store.read_backup(num, &email));
+        let marked = app
+            .usage
+            .entries(&ids, &[], crate::timefmt::now_epoch())
+            .get(num)
+            .is_some_and(|entry| entry.token_dead(stored_fp.as_deref()));
+        if marked {
+            style::warning(&format!(
+                "Account-{num} ({email}) still reads \"re-login needed\": the mark could not be cleared. Run \
+                 this command again."
+            ));
+        }
+    }
+    Ok(())
+}
+
 // -- add ------------------------------------------------------------------------
 
 /// Guard for `add`: the stored token must be this account's.
@@ -393,24 +636,6 @@ pub fn add_account(app: &App, slot: Option<i64>, assume_yes: bool, alias: Option
         carried.insert("alias".into(), json!(a));
     }
 
-    // Destructive cleanup only now, with the new account's data in memory.
-    if let Some(old) = &migrate_from {
-        session::ensure_no_live_session(&app.paths, old, &roster.email(old), "the move")?;
-    }
-    if let Some((d_email, d_org)) = &displace {
-        drop_slot(app, &mut roster, &num, "the operation")?;
-        app.save_roster(&mut roster)?;
-        mappings::prune_account(app, d_email, d_org);
-    }
-    if let Some(old) = &migrate_from {
-        drop_slot(app, &mut roster, old, "the operation")?;
-        app.save_roster(&mut roster)?;
-    }
-
-    app.write_account_credentials(&num, &identity.email, &credentials)?;
-    app.write_config_backup(&num, &identity.email, &config)?;
-    clear_strike(app, &num, &identity.email, &identity.org_uuid);
-
     let mut record = Object::new();
     record.insert("email".into(), json!(identity.email));
     record.insert("uuid".into(), json!(identity.account_uuid));
@@ -420,12 +645,10 @@ pub fn add_account(app: &App, slot: Option<i64>, assume_yes: bool, alias: Option
     for (k, v) in carried {
         record.insert(k, v);
     }
-    roster.accounts_mut().insert(num.clone(), Value::Object(record));
     if let Ok(n) = num.parse::<i64>() {
-        roster.add_to_sequence(n);
         roster.set_active(n);
     }
-    app.save_roster(&mut roster)?;
+    store_slot(app, &mut roster, &num, record, &credentials, &config, displace, migrate_from.clone())?;
     log::info(format!(
         "Added account {num}: {} (org: {})",
         identity.email,
@@ -557,21 +780,6 @@ pub fn add_token(app: &App, token: &str, email: Option<&str>, slot: Option<i64>,
             }
         }
     }
-    if let Some(old) = &migrate_from {
-        session::ensure_no_live_session(&app.paths, old, &roster.email(old), "the move")?;
-    }
-    if let Some((d_email, d_org)) = &displace {
-        drop_slot(app, &mut roster, &num, "the operation")?;
-        app.save_roster(&mut roster)?;
-        mappings::prune_account(app, d_email, d_org);
-    }
-    if let Some(old) = &migrate_from {
-        drop_slot(app, &mut roster, old, "the operation")?;
-        app.save_roster(&mut roster)?;
-    }
-    app.write_account_credentials(&num, &email, &credentials)?;
-    app.write_config_backup(&num, &email, &config)?;
-    clear_strike(app, &num, &email, "");
     let mut record = Object::new();
     record.insert("email".into(), json!(email));
     record.insert("uuid".into(), json!(""));
@@ -584,9 +792,7 @@ pub fn add_token(app: &App, token: &str, email: Option<&str>, slot: Option<i64>,
     for (k, v) in carried {
         record.insert(k, v);
     }
-    roster.accounts_mut().insert(num.clone(), Value::Object(record));
-    roster.add_to_sequence(target_slot);
-    app.save_roster(&mut roster)?;
+    store_slot(app, &mut roster, &num, record, &credentials, &config, displace, migrate_from)?;
     log::info(format!("Added account {num} from {what}"));
     crate::out!(
         "{} Account {num}: {email} {} {}",
@@ -1267,6 +1473,189 @@ pub fn purge(app: &App, assume_yes: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::HashMap as StdHashMap;
+
+    fn test_app(dir: &std::path::Path) -> App {
+        let paths = crate::paths::DataPaths::new(dir.join("data"));
+        App {
+            platform: crate::platform::Platform::Linux,
+            store: crate::store::CredentialStore::new(
+                crate::platform::Platform::Linux,
+                paths.clone(),
+                Box::new(crate::keychain::DirKeychain::new(&dir.join("kc"))),
+            ),
+            usage: crate::usage_store::UsageStore::new(&paths.cache_dir),
+            settings: crate::settings::Settings::load(&paths.root),
+            paths,
+            verdicts: std::sync::Mutex::new(StdHashMap::new()),
+            session_login_looks: std::sync::Mutex::new(StdHashMap::new()),
+        }
+    }
+
+    fn login(token: &str) -> String {
+        json!({"claudeAiOauth": {"accessToken": format!("at-{token}"), "refreshToken": format!("rt-{token}"), "expiresAt": 9999999999000i64}})
+            .to_string()
+    }
+
+    fn store_record(email: &str, org: &str) -> Object {
+        let mut record = Object::new();
+        record.insert("email".into(), json!(email));
+        record.insert("uuid".into(), json!(""));
+        record.insert("organizationUuid".into(), json!(org));
+        record.insert("organizationName".into(), json!(""));
+        record.insert("added".into(), json!(timefmt::timestamp()));
+        record
+    }
+
+    fn managing(app: &App, slots: &[(&str, &str, &str, &str)]) -> Roster {
+        // (num, token, email, org): seed roster rows and backups.
+        app.setup_directories().unwrap();
+        let mut roster = Roster::empty();
+        for (num, token, email, org) in slots {
+            roster.accounts_mut().insert(
+                num.to_string(),
+                json!({"email": email, "uuid": "", "organizationUuid": org, "organizationName": ""}),
+            );
+            app.write_account_credentials(num, email, &login(token)).unwrap();
+            app.write_config_backup(num, email, "{}").unwrap();
+        }
+        let seq: Vec<i64> = slots.iter().filter_map(|(n, ..)| n.parse().ok()).collect();
+        roster.set_sequence(seq);
+        app.save_roster(&mut roster).unwrap();
+        roster
+    }
+
+    fn access(app: &App, num: &str, email: &str) -> String {
+        creds::extract_access_token(&app.store.read_backup(num, email)).unwrap_or_default()
+    }
+
+    #[test]
+    fn an_occupant_that_differs_only_in_letter_case_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut roster = managing(&app, &[("1", "a", "a@x.com", ""), ("2", "b", "B@x.com", "")]);
+        let err = store_slot(
+            &app,
+            &mut roster,
+            "2",
+            store_record("b@x.com", ""),
+            &login("c"),
+            "{}",
+            Some(("B@x.com".to_string(), String::new())),
+            None,
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("only in letter case"), "{err}");
+        // Nothing was changed.
+        assert_eq!(access(&app, "2", "B@x.com"), "at-b");
+        let on_disk = app.roster().unwrap().unwrap();
+        assert_eq!(on_disk.email("2"), "B@x.com");
+    }
+
+    #[test]
+    fn a_successful_move_empties_the_old_slot_and_the_occupants_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut roster = managing(&app, &[("1", "a", "a@x.com", ""), ("2", "b", "b@x.com", "")]);
+        store_slot(
+            &app,
+            &mut roster,
+            "2",
+            store_record("a@x.com", ""),
+            &login("a2"),
+            "{}",
+            Some(("b@x.com".to_string(), String::new())),
+            Some("1".to_string()),
+        )
+        .unwrap();
+        let on_disk = app.roster().unwrap().unwrap();
+        assert!(!on_disk.has("1"));
+        assert_eq!(on_disk.email("2"), "a@x.com");
+        assert_eq!(on_disk.sequence(), vec![2]);
+        assert_eq!(access(&app, "2", "a@x.com"), "at-a2");
+        assert_eq!(app.store.read_backup("1", "a@x.com"), "");
+        assert_eq!(app.store.read_backup("2", "b@x.com"), "");
+    }
+
+    #[test]
+    fn nothing_of_a_same_email_occupant_stays_under_the_new_login() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut roster = managing(&app, &[("1", "a", "a@x.com", ""), ("2", "b", "a@x.com", "org-two")]);
+        let profile = session::session_dir(&app.paths, "2", "a@x.com");
+        std::fs::create_dir_all(&profile).unwrap();
+        store_slot(
+            &app,
+            &mut roster,
+            "2",
+            store_record("a@x.com", ""),
+            &login("a2"),
+            "{}",
+            Some(("a@x.com".to_string(), "org-two".to_string())),
+            Some("1".to_string()),
+        )
+        .unwrap();
+        assert_eq!(access(&app, "2", "a@x.com"), "at-a2");
+        assert_eq!(app.store.read_previous_backup("2", "a@x.com"), "");
+        assert!(!profile.exists());
+        assert_eq!(app.read_config_backup("1", "a@x.com"), "");
+    }
+
+    #[test]
+    fn a_same_email_occupant_with_an_undecodable_config_is_refused() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut roster = managing(&app, &[("1", "a", "a@x.com", ""), ("2", "b", "a@x.com", "org-two")]);
+        let path = app.paths.config_backup("2", "a@x.com");
+        std::fs::write(&path, [0xffu8]).unwrap();
+        let err = store_slot(
+            &app,
+            &mut roster,
+            "2",
+            store_record("a@x.com", ""),
+            &login("a2"),
+            "{}",
+            Some(("a@x.com".to_string(), "org-two".to_string())),
+            Some("1".to_string()),
+        )
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("could not be read"), "{err}");
+        assert_eq!(access(&app, "2", "a@x.com"), "at-b");
+        assert_eq!(std::fs::read(&path).unwrap(), vec![0xffu8]);
+    }
+
+    #[test]
+    fn an_undecodable_leftover_config_does_not_stop_an_add() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut roster = managing(&app, &[("1", "a", "a@x.com", ""), ("2", "b", "b@x.com", "")]);
+        std::fs::create_dir_all(&app.paths.configs_dir).unwrap();
+        std::fs::write(app.paths.config_backup("5", "c@x.com"), [0xffu8]).unwrap();
+        store_slot(&app, &mut roster, "5", store_record("c@x.com", ""), &login("c"), "{}", None, None).unwrap();
+        assert_eq!(access(&app, "5", "c@x.com"), "at-c");
+    }
+
+    #[test]
+    fn restore_puts_the_previous_login_back_or_leaves_an_unread_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let _roster = managing(&app, &[("2", "b", "a@x.com", "org-two")]);
+        let previous = app.store.read_backup("2", "a@x.com");
+        // A failed add overwrote the key; restore puts the occupant back.
+        app.write_account_credentials("2", "a@x.com", &login("a2")).unwrap();
+        app.write_config_backup("2", "a@x.com", "{\"new\":1}").unwrap();
+        restore_slot_key(&app, "2", "a@x.com", &previous, false, "{}", true);
+        assert_eq!(access(&app, "2", "a@x.com"), "at-b");
+
+        // Unreadable before the add: the new login stays, the config is removed.
+        app.write_account_credentials("2", "a@x.com", &login("a2")).unwrap();
+        app.write_config_backup("2", "a@x.com", "{\"new\":1}").unwrap();
+        restore_slot_key(&app, "2", "a@x.com", "", true, "", false);
+        assert_eq!(access(&app, "2", "a@x.com"), "at-a2");
+        assert_eq!(app.read_config_backup("2", "a@x.com"), "");
+    }
 
     fn roster_with(records: &[(&str, Value)]) -> Roster {
         let mut roster = Roster::empty();
