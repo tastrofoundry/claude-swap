@@ -70,6 +70,76 @@ struct BackupReadCache {
     entries: std::collections::HashMap<(String, String), (String, Instant)>,
 }
 
+/// Collapse `.`/`..` in a `/`-joined spelling without touching the disk, so
+/// the result is the string a launcher at the target usually exports.
+fn lexical_norm(path: &str) -> String {
+    let absolute = path.starts_with('/');
+    let mut parts: Vec<&str> = Vec::new();
+    for part in path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.last().is_some_and(|p| *p != "..") {
+                    parts.pop();
+                } else if !absolute {
+                    parts.push(part);
+                }
+            }
+            other => parts.push(other),
+        }
+    }
+    let joined = parts.join("/");
+    if absolute {
+        format!("/{joined}")
+    } else if joined.is_empty() {
+        ".".to_string()
+    } else {
+        joined
+    }
+}
+
+fn same_file(a: &str, b: &str) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (Ok(a), Ok(b)) = (fs::metadata(a), fs::metadata(b)) else { return false };
+        a.dev() == b.dev() && a.ino() == b.ino()
+    }
+    #[cfg(not(unix))]
+    {
+        match (fs::canonicalize(a), fs::canonicalize(b)) {
+            (Ok(a), Ok(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+/// Keychain services that may hold a profile's credential, in lookup order:
+/// the profile's own exported spelling first, then its symlink target's.
+/// Claude hashes the exported `CLAUDE_CONFIG_DIR` verbatim, so a symlinked
+/// profile launched at its target rotates an item the link's name never
+/// sees. An `override` (the unsuffixed default-profile item) stands alone.
+pub fn keychain_services(config_dir: &str, service_override: Option<&str>) -> Vec<String> {
+    if let Some(over) = service_override {
+        return vec![over.to_string()];
+    }
+    let mut services = vec![keychain_service_name(config_dir)];
+    let Ok(target) = fs::read_link(config_dir) else { return services };
+    let target = target.to_string_lossy().into_owned();
+    if Path::new(&target).is_absolute() {
+        services.push(keychain_service_name(&target));
+        return services;
+    }
+    let parent = config_dir.rfind('/').map_or("", |i| &config_dir[..i]);
+    let raw = if parent.is_empty() { target } else { format!("{parent}/{target}") };
+    let lexical = lexical_norm(&raw);
+    if lexical != raw && same_file(&lexical, &raw) {
+        services.push(keychain_service_name(&lexical));
+    }
+    services.push(keychain_service_name(&raw));
+    services
+}
+
 /// The Keychain service Claude Code derives for a non-default config dir: it
 /// hashes the raw `CLAUDE_CONFIG_DIR` value, NFC-normalized and unresolved.
 pub fn keychain_service_name(config_dir: &str) -> String {
@@ -445,6 +515,37 @@ impl CredentialStore {
     /// With `strict_keychain`, an unreadable (not absent) Keychain item is an
     /// error rather than a silent fall-through to the plaintext seed, which
     /// on macOS may be a superseded generation.
+    /// One service's item, with one retry under `strict` (mirroring the
+    /// active read's): a settling Keychain can fail one call and answer the
+    /// next. Returns the last error when every attempt errored.
+    fn keychain_entry(&self, service: &str, strict: bool) -> KcResult<Option<String>> {
+        let account = keychain_account_name();
+        let attempts = if strict { 2 } else { 1 };
+        let mut last = None;
+        for attempt in 0..attempts {
+            match self.kc_call(|kc| kc.get(service, &account)) {
+                Ok(v) => return Ok(v),
+                Err(e) => {
+                    last = Some(e);
+                    if attempt + 1 < attempts {
+                        thread::sleep(ACTIVE_READ_RETRY_DELAY);
+                    }
+                }
+            }
+        }
+        Err(last.expect("at least one attempt"))
+    }
+
+    /// A profile's own hashed Keychain item only, never its plaintext seed:
+    /// `None` when absent or unreadable (the caller cannot tell, and acts
+    /// only on a value it can compare).
+    pub fn profile_keychain_value(&self, config_dir: &str) -> Option<String> {
+        if !self.platform.is_macos() {
+            return None;
+        }
+        self.keychain_entry(&keychain_service_name(config_dir), true).ok().flatten()
+    }
+
     pub fn read_config_dir_credentials(
         &self,
         config_dir: &str,
@@ -452,20 +553,21 @@ impl CredentialStore {
         service_override: Option<&str>,
     ) -> Result<String> {
         if self.platform.is_macos() {
-            let service = service_override.map(str::to_string).unwrap_or_else(|| keychain_service_name(config_dir));
-            let account = keychain_account_name();
-            match self.kc_call(|kc| kc.get(&service, &account)) {
-                Ok(Some(v)) if !v.is_empty() => return Ok(v),
-                Ok(_) => {}
-                Err(e) => {
-                    if strict_keychain {
-                        return Err(Error::CredentialRead(format!(
-                            "The macOS Keychain is unreadable right now ({e}); refusing to capture \
-                             a plaintext fallback that may be a superseded generation. Retry from \
-                             a GUI terminal."
-                        )));
+            for service in keychain_services(config_dir, service_override) {
+                match self.keychain_entry(&service, strict_keychain) {
+                    Ok(Some(v)) if !v.is_empty() => return Ok(v),
+                    Ok(_) => {}
+                    Err(e) => {
+                        if strict_keychain {
+                            return Err(Error::CredentialRead(format!(
+                                "The macOS Keychain is unreadable right now ({e}); refusing to capture \
+                                 a plaintext fallback that may be a superseded generation. Retry from \
+                                 a GUI terminal."
+                            )));
+                        }
+                        log::warn(format!("Keychain read for {config_dir} failed: {e}"));
+                        break;
                     }
-                    log::warn(format!("Keychain read for {config_dir} failed: {e}"));
                 }
             }
         }
@@ -1158,6 +1260,36 @@ mod tests {
     fn store(platform: Platform, root: &Path, kc_dir: &Path) -> CredentialStore {
         let paths = DataPaths::new(root.to_path_buf());
         CredentialStore::new(platform, paths, Box::new(DirKeychain::new(kc_dir)))
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn services_follow_a_symlinked_profile_to_its_target() {
+        let root = tempfile::tempdir().unwrap();
+        let space = root.path().join("space");
+        std::fs::create_dir_all(&space).unwrap();
+        let sessions = root.path().join("sessions");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let name = |p: &str| keychain_service_name(p);
+
+        let absolute = sessions.join("abs");
+        std::os::unix::fs::symlink(&space, &absolute).unwrap();
+        assert_eq!(
+            keychain_services(&absolute.display().to_string(), None),
+            vec![name(&absolute.display().to_string()), name(&space.display().to_string())]
+        );
+
+        let relative = sessions.join("rel");
+        std::os::unix::fs::symlink("../space", &relative).unwrap();
+        let raw = format!("{}/../space", sessions.display());
+        assert_eq!(
+            keychain_services(&relative.display().to_string(), None),
+            vec![name(&relative.display().to_string()), name(&space.display().to_string()), name(&raw)]
+        );
+
+        // An override stands alone, and a plain directory names only itself.
+        assert_eq!(keychain_services(&absolute.display().to_string(), Some("SVC")), vec!["SVC"]);
+        assert_eq!(keychain_services(&space.display().to_string(), None), vec![name(&space.display().to_string())]);
     }
 
     #[test]

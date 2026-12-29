@@ -74,8 +74,10 @@ fn adopt_before_add(app: &App, num: &str, email: &str, org_uuid: &str) -> Result
     {
         return Err(Error::Session(format!(
             "Account-{num} ({email}) has a session profile whose credential has rotated past the stored backup, \
-             and it could not be adopted into the backup. Nothing was changed. Run 'cswap run {num}' once and \
-             exit, or sign the account in again with 'cswap login {num}', then retry the add."
+             and it could not be adopted into the backup. Nothing was changed. Re-login inside the profile \
+             ('cswap run {num}', then /login) so its identity is rewritten, or, if that run stops at the \
+             profile, sign in again with {}. Then retry the add.",
+            session::sign_in_remedy(num, email)
         )));
     }
     Ok(())
@@ -1117,8 +1119,10 @@ fn read_slot(app: &App, roster: &Roster, num: &str, action: &str) -> Result<Slot
     {
         return Err(Error::Session(format!(
             "Account-{num} ({email}) has a session profile whose credential is newer than the stored backup, \
-             and it could not be captured. Nothing was changed. Run 'cswap run {num}' once and exit, or sign \
-             the account in again with 'cswap login {num}', then retry {action}."
+             and it could not be captured. Nothing was changed. Re-login inside the profile ('cswap run \
+             {num}', then /login) so its identity is rewritten, or, if that run stops at the profile, sign \
+             in again with {}. Then retry {action}.",
+            session::sign_in_remedy(num, &email)
         )));
     }
     let (mut credentials, unreadable) = app.store.read_backup_ex(num, &email);

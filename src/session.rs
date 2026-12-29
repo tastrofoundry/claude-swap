@@ -80,6 +80,10 @@ pub struct ClaudeSession {
     /// What Claude Code says the session is doing: `busy`, `idle`, `shell`,
     /// or empty when the record carries no status.
     pub status: String,
+    /// What Claude Code calls the session, or empty when the record has none.
+    pub name: String,
+    /// When the session started, in epoch milliseconds; 0 when unknown.
+    pub started_at: i64,
 }
 
 /// Whether Claude Code is working right now in any of these sessions.
@@ -234,6 +238,8 @@ pub fn scan_live_sessions(config_dir: &Path) -> (Vec<ClaudeSession>, usize) {
                     cwd: text("cwd"),
                     entrypoint: text("entrypoint"),
                     status: text("status"),
+                    name: text("name"),
+                    started_at: record.get("startedAt").and_then(Value::as_i64).unwrap_or(0),
                 },
             ));
         }
@@ -251,6 +257,92 @@ pub fn scan_live_sessions(config_dir: &Path) -> (Vec<ClaudeSession>, usize) {
         .map(|(_, session)| session)
         .collect();
     (sessions, unreadable)
+}
+
+/// One printable line of a record's free text: unprintables become spaces
+/// and runs of them collapse, so a record cannot inject terminal escapes.
+fn record_text(value: &str) -> String {
+    value
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+/// A record's directory, printable (unprintables show as `?`, so the path
+/// stays one that exists), home abbreviated to `~`.
+fn record_path(value: &str) -> String {
+    let printable: String = value.chars().map(|c| if c.is_control() { '?' } else { c }).collect();
+    let home = paths::home_dir().display().to_string();
+    match printable.strip_prefix(&home) {
+        Some(rest) if rest.is_empty() || rest.starts_with('/') => format!("~{rest}"),
+        _ => printable,
+    }
+}
+
+fn entrypoint_label(entrypoint: &str) -> &str {
+    match entrypoint {
+        "cli" => "CLI",
+        "claude-vscode" => "VS Code",
+        "claude-desktop" => "Desktop",
+        "sdk-cli" | "sdk-ts" | "sdk-py" => "SDK",
+        "mcp" => "MCP",
+        "local-agent" => "Agent",
+        "remote" => "Remote",
+        other => other,
+    }
+}
+
+fn session_age(started_at_ms: i64) -> String {
+    let elapsed = crate::timefmt::now_epoch() as i64 - started_at_ms / 1000;
+    if elapsed < 60 {
+        "just now".to_string()
+    } else if elapsed < 3600 {
+        format!("{}m ago", elapsed / 60)
+    } else if elapsed < 86400 {
+        format!("{}h ago", elapsed / 3600)
+    } else {
+        format!("{}d ago", elapsed / 86400)
+    }
+}
+
+/// A line per session saying which one it is — PID, name and directory,
+/// then its kind, status and age — each on its own indented line, to append
+/// to a message that says why the sessions are in the way. Empty for none.
+pub fn session_details(sessions: &[ClaudeSession]) -> String {
+    sessions
+        .iter()
+        .map(|s| {
+            let mut name = record_text(&s.name);
+            if name.chars().count() > 60 {
+                name = format!("{}...", name.chars().take(57).collect::<String>().trim_end());
+            }
+            let started = (s.started_at > 0).then(|| format!("started {}", session_age(s.started_at)));
+            let facts: Vec<String> = [
+                Some(entrypoint_label(&record_text(&s.entrypoint)).to_string()),
+                Some(record_text(&s.status)),
+                started,
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|f| !f.is_empty())
+            .collect();
+            let known = facts.join(", ");
+            let parts: Vec<String> = [
+                Some(format!("PID {}", s.pid)),
+                (!name.is_empty()).then(|| format!("\"{name}\"")),
+                Some(record_path(&s.cwd)),
+                (!known.is_empty()).then(|| format!("({known})")),
+            ]
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.is_empty())
+            .collect();
+            format!("\n  {}", parts.join("  "))
+        })
+        .collect()
 }
 
 /// No live claude in the profile and no unreadable session record.
@@ -314,17 +406,35 @@ pub fn clear_session_stale(dir: &Path) {
 /// Drop a profile's credential material so the next `cswap run`
 /// re-bootstraps from the account's backup. History and `.claude.json`
 /// survive.
+///
+/// A Keychain item that cannot be deleted, or one the profile is still read
+/// through (a symlinked profile's target item) and cannot be read, leaves
+/// the profile marked stale: it may hold the dropped login, and the mark
+/// keeps the next run from reading it as a newer one. A login made by hand
+/// into the profile's own item while it is marked is dropped by that run
+/// as well.
 pub fn invalidate_session_credentials(store: &CredentialStore, dir: &Path) -> std::io::Result<()> {
     if !dir.is_dir() {
         return Ok(());
     }
-    store.delete_profile_keychain_entry(&dir.display().to_string());
+    let mut dropped = store.delete_profile_keychain_entry(&dir.display().to_string());
     match fs::remove_file(dir.join(".credentials.json")) {
         Ok(()) => {}
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }
-    clear_session_stale(dir);
+    if dropped {
+        // A symlinked profile is also read through its target's item, which
+        // is not this profile's to delete.
+        if store.read_config_dir_credentials(&dir.display().to_string(), true, None).is_err() {
+            dropped = false;
+        }
+    }
+    if dropped {
+        clear_session_stale(dir);
+    } else if !mark_session_stale(dir) {
+        log::error(format!("Session profile {} kept a Keychain item and could not be marked stale.", dir.display()));
+    }
     Ok(())
 }
 
@@ -371,23 +481,73 @@ fn expires_at(credentials: &str) -> i64 {
     creds::access_token_expires_at_ms(credentials).unwrap_or(0)
 }
 
+/// The command that stores a new login for the slot. `cswap login` refuses
+/// a slot under the token placeholder address.
+pub fn sign_in_remedy(num: &str, email: &str) -> String {
+    if email.ends_with(crate::roster::TOKEN_PLACEHOLDER_DOMAIN) {
+        format!("'cswap add-token --slot {num} --email {email}' with a new token")
+    } else {
+        format!("'cswap login {num}'")
+    }
+}
+
+/// An unreadable login is not a missing one: never send the user to a
+/// re-add over it.
+pub fn unreadable_backup_error(num: &str) -> Error {
+    Error::Session(format!(
+        "Account-{num}'s stored login cannot be read right now. On macOS, if the Keychain is \
+         locked or there is no GUI session, retry from a GUI terminal. If its credential file \
+         cannot be read, fix access to the file and retry. Do not re-add."
+    ))
+}
+
+fn unreadable_profile_error(num: &str) -> Error {
+    Error::Session(format!(
+        "Account-{num}: the session profile's Keychain item cannot be read right now (locked \
+         or no GUI session), and it may hold a newer login than the stored one. Retry from a \
+         GUI terminal; do not re-add."
+    ))
+}
+
 /// The profile's credential when it has rotated past the stored backup: the
 /// backup is then a consumed generation and must not be activated.
-pub fn profile_ahead(app: &App, num: &str, email: &str, org_uuid: &str) -> Option<String> {
+///
+/// With `strict`, a Keychain item that cannot be read is an error instead
+/// of being answered from the seed file, and a stored login that cannot be
+/// read is [`unreadable_backup_error`] instead of answering `None`.
+fn profile_ahead_inner(app: &App, num: &str, email: &str, org_uuid: &str, strict: bool) -> Result<Option<String>> {
     let dir = session_dir(&app.paths, num, email);
-    if is_session_stale(&dir) {
-        return None;
+    if !dir.is_dir() || is_session_stale(&dir) {
+        return Ok(None);
     }
-    let profile = read_session_credentials(&app.store, &dir)?;
+    let profile = if strict {
+        match app.store.read_config_dir_credentials(&dir.display().to_string(), true, None)? {
+            c if c.is_empty() => None,
+            c => Some(c),
+        }
+    } else {
+        read_session_credentials(&app.store, &dir)
+    };
+    let Some(profile) = profile else { return Ok(None) };
     // A login that cannot be renewed is never worth more than the backup.
     if !creds::has_oauth_token_pair(&profile) || identity_drifted(&dir, email, org_uuid) {
-        return None;
+        return Ok(None);
     }
     let (backup, unreadable) = app.store.read_backup_ex(num, email);
-    if unreadable || creds::credential_fingerprint(&profile) == creds::credential_fingerprint(&backup) {
-        return None;
+    if unreadable {
+        if strict {
+            return Err(unreadable_backup_error(num));
+        }
+        return Ok(None);
     }
-    (expires_at(&profile) > expires_at(&backup)).then_some(profile)
+    if creds::credential_fingerprint(&profile) == creds::credential_fingerprint(&backup) {
+        return Ok(None);
+    }
+    Ok((expires_at(&profile) > expires_at(&backup)).then_some(profile))
+}
+
+pub fn profile_ahead(app: &App, num: &str, email: &str, org_uuid: &str) -> Option<String> {
+    profile_ahead_inner(app, num, email, org_uuid, false).ok().flatten()
 }
 
 /// Capture a credential an exited session rotated back into the account's
@@ -403,7 +563,43 @@ pub fn adopt_session_credential(app: &App, num: &str, email: &str, org_uuid: &st
 
 /// [`adopt_session_credential`] for a caller that already holds cswap's lock.
 /// `quarantine` is the slot's usage entry when it is quarantined: a profile
-/// still holding the struck generation is then not adopted.
+/// still holding the struck generation is then not adopted. `strict` is as
+/// in [`profile_ahead_inner`], and a failed save is then the error itself so
+/// the caller can name it.
+fn adopt_session_credential_inner(
+    app: &App,
+    num: &str,
+    email: &str,
+    org_uuid: &str,
+    quarantine: Option<&crate::usage_store::UsageEntry>,
+    strict: bool,
+) -> Result<Option<bool>> {
+    let dir = session_dir(&app.paths, num, email);
+    if !dir.is_dir() {
+        return Ok(Some(false));
+    }
+    if !quiescent(&dir) {
+        return Ok(None);
+    }
+    let Some(profile) = profile_ahead_inner(app, num, email, org_uuid, strict)? else {
+        return Ok(Some(false));
+    };
+    if !creds::has_oauth_token_pair(&profile)
+        || quarantine.is_some_and(|entry| entry.token_dead(creds::credential_fingerprint(&profile).as_deref()))
+    {
+        return Ok(Some(false));
+    }
+    // A write needs positive identity.
+    if read_session_identity(&dir).is_none() {
+        return Ok(None);
+    }
+    // A pure store write: the profile already holds this generation, so it
+    // must not be invalidated.
+    app.store.write_backup(num, email, &profile)?;
+    log::info(format!("Adopted account {num}'s session credential into its backup"));
+    Ok(Some(true))
+}
+
 pub fn adopt_session_credential_locked(
     app: &App,
     num: &str,
@@ -411,28 +607,8 @@ pub fn adopt_session_credential_locked(
     org_uuid: &str,
     quarantine: Option<&crate::usage_store::UsageEntry>,
 ) -> Option<bool> {
-    let dir = session_dir(&app.paths, num, email);
-    if !dir.is_dir() {
-        return Some(false);
-    }
-    if !quiescent(&dir) {
-        return None;
-    }
-    let Some(profile) = profile_ahead(app, num, email, org_uuid) else {
-        return Some(false);
-    };
-    if quarantine.is_some_and(|entry| entry.token_dead(creds::credential_fingerprint(&profile).as_deref())) {
-        return Some(false);
-    }
-    // A write needs positive identity.
-    read_session_identity(&dir)?;
-    // A pure store write: the profile already holds this generation, so it
-    // must not be invalidated.
-    match app.store.write_backup(num, email, &profile) {
-        Ok(()) => {
-            log::info(format!("Adopted account {num}'s session credential into its backup"));
-            Some(true)
-        }
+    match adopt_session_credential_inner(app, num, email, org_uuid, quarantine, false) {
+        Ok(v) => v,
         Err(e) => {
             log::warn(format!("Could not adopt account {num}'s session credential: {e}"));
             None
@@ -549,7 +725,49 @@ fn load_profile_config(path: &Path) -> Result<Object> {
     }
 }
 
-fn bootstrap(app: &App, dir: &Path, num: &str, email: &str) -> Result<()> {
+fn bootstrap(app: &App, dir: &Path, num: &str, email: &str, org_uuid: &str) -> Result<()> {
+    // The seed replaces the profile's login, so a newer one is saved to the
+    // slot first and seeded from there. Both reads are strict: a lenient one
+    // answers the older seed file for a Keychain item it cannot read. A
+    // profile marked stale is due to be replaced, readable or not.
+    let ahead = match profile_ahead_inner(app, num, email, org_uuid, true) {
+        Ok(ahead) => ahead,
+        Err(Error::CredentialRead(_)) => return Err(unreadable_profile_error(num)),
+        Err(e) => return Err(e),
+    };
+    if ahead.is_some() {
+        let held = format!("Account-{num}: the session profile holds a newer login than the stored one");
+        match adopt_session_credential_inner(app, num, email, org_uuid, None, true) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => {
+                return Err(Error::Session(format!(
+                    "{held}, and it could not be read again to save it to the slot. The profile \
+                     is left as it is. Run this again."
+                )))
+            }
+            Ok(None) => {
+                return Err(Error::Session(format!(
+                    "{held}. It is not saved to the slot while a Claude instance runs in the \
+                     profile, while a session record in {}/sessions cannot be read, or while \
+                     {}/.claude.json names no account, so the profile is left as it is. Close \
+                     that instance and run this again; if it stops here again, run {}.{}",
+                    dir.display(),
+                    dir.display(),
+                    sign_in_remedy(num, email),
+                    session_details(&scan_live_sessions(dir).0)
+                )))
+            }
+            Err(Error::CredentialRead(_)) => return Err(unreadable_profile_error(num)),
+            Err(e @ Error::Session(_)) => return Err(e),
+            Err(e) => {
+                return Err(Error::Session(format!(
+                    "{held}, and saving it to the slot failed ({}). The profile is left as it \
+                     is. Fix that and run this again.",
+                    e.message()
+                )))
+            }
+        }
+    }
     // Refuse a second copy of the login Claude Code is using right now: two
     // holders of one refresh token invalidate each other on rotation.
     let live = app.store.read_active();
@@ -564,29 +782,48 @@ fn bootstrap(app: &App, dir: &Path, num: &str, email: &str) -> Result<()> {
         }
     }
     if backup.is_empty() {
-        return Err(Error::Session(if unreadable {
-            format!(
-                "Account-{num}'s backup is in the macOS Keychain but it is unreadable right now \
-                 (locked or no GUI session). Retry from a GUI terminal; do not re-add."
-            )
+        return Err(if unreadable {
+            unreadable_backup_error(num)
         } else {
-            format!("Account-{num} has no stored credentials. Re-add with: cswap add --slot {num}")
-        }));
+            Error::Session(format!("Account-{num} has no stored credentials. Re-add with: cswap add --slot {num}"))
+        });
     }
     let config: Value = serde_json::from_str(&app.read_config_backup(num, email)).unwrap_or(json!({}));
     let oauth_account = config.get("oauthAccount").filter(|v| crate::roster::truthy(v)).cloned().ok_or_else(|| {
         Error::Session(format!("Account-{num} has no stored config backup. Re-add with: cswap add --slot {num}"))
     })?;
     fsutil::create_private_dir(dir)?;
-    if !quiescent(dir) {
-        return Err(Error::Session(format!(
-            "Account-{num} has a running session or unreadable session records. Close the session before retrying."
-        )));
-    }
     let _cfg = DirLock::acquire(&dir.join(".claude.json.lock"), DEFAULT_TIMEOUT, CONFIG_STALENESS)?;
     let profile_config = dir.join(".claude.json");
     let mut doc = load_profile_config(&profile_config)?;
-    app.store.delete_profile_keychain_entry(&dir.display().to_string());
+    // Claude reads the keychain before the plaintext file, so a stale hashed
+    // entry from an earlier profile at this path would shadow the seed.
+    if !app.store.delete_profile_keychain_entry(&dir.display().to_string()) {
+        let service = crate::store::keychain_service_name(&dir.display().to_string());
+        let item = app.store.profile_keychain_value(&dir.display().to_string());
+        // A setup token's fingerprint covers the whole text, which Claude
+        // may have added keys to, so the access token is compared too.
+        let token = creds::access_token_fingerprint(&backup);
+        if let Some(item) = item.filter(|i| !i.is_empty()) {
+            let another = creds::credential_fingerprint(&item) != creds::credential_fingerprint(&backup)
+                && !(token.is_some() && creds::access_token_fingerprint(&item) == token);
+            if another {
+                // Unmarked, the next run would reuse the profile on that login.
+                if !mark_session_stale(dir) {
+                    log::error(format!(
+                        "Account {num}'s session profile kept a Keychain item and could not be \
+                         marked stale."
+                    ));
+                }
+                return Err(Error::Session(format!(
+                    "Account-{num} ({email}): the session profile's Keychain item still holds \
+                     another login than the stored one and could not be deleted. Claude would \
+                     use that one, so nothing was started. Delete the item named \"{service}\" \
+                     in Keychain Access, then run this again."
+                )));
+            }
+        }
+    }
     // Plaintext on every platform, by design: cswap never writes claude's
     // hashed Keychain format, and claude migrates the seed on first write.
     fsutil::atomic_write_text(&dir.join(".credentials.json"), &backup)?;
@@ -597,6 +834,7 @@ fn bootstrap(app: &App, dir: &Path, num: &str, email: &str) -> Result<()> {
         doc.insert("theme".into(), config.get("theme").filter(|t| t.is_string()).cloned().unwrap_or(json!("dark")));
     }
     jsonio::write_object(&profile_config, &doc)?;
+    // Seeded: a mark left now would drop what the session rotates next.
     clear_session_stale(dir);
     Ok(())
 }
@@ -1068,8 +1306,10 @@ fn setup_session(
         // Swap and move hold this lock for their whole mutation, so from
         // here the backup that seeds the profile cannot change owner.
         resolve_expecting(app, num, Some(identity))?;
+        let mut dropped = false;
         if is_session_stale(&dir) && quiescent(&dir) {
             let _ = invalidate_session_credentials(&app.store, &dir);
+            dropped = true;
         }
         if is_session_valid(&app.store, claude, &dir, email, org_uuid) {
             // A peer may have bootstrapped on an older generation.
@@ -1078,13 +1318,15 @@ fn setup_session(
             let matches = profile.is_empty()
                 || backup.is_empty()
                 || creds::credential_fingerprint(&profile) == creds::credential_fingerprint(&backup);
-            if !matches && quiescent(&dir) {
-                bootstrap(app, &dir, num, email)?;
+            // A login dropped above is always written again: with its
+            // Keychain item left behind, the probe can still say "valid".
+            if (dropped || !matches) && quiescent(&dir) {
+                bootstrap(app, &dir, num, email, org_uuid)?;
             }
             sync_sharing(&dir, opts.share, share_history);
             return Ok((dir, num.to_string()));
         }
-        bootstrap(app, &dir, num, email)?;
+        bootstrap(app, &dir, num, email, org_uuid)?;
         sync_sharing(&dir, opts.share, share_history);
         let mut verdict = session_validity(claude, &dir, email, org_uuid);
         if verdict == Validity::Unknown && artifacts_say_usable(&app.store, &dir, email, org_uuid) {
@@ -1406,6 +1648,202 @@ mod tests {
         assert_eq!(live[0].pid, std::process::id() as i64);
         assert_eq!(unreadable, 1);
         assert!(!quiescent(dir.path()));
+    }
+
+    const SEED_CREDS: &str = r#"{"claudeAiOauth":{"accessToken":"at-old","refreshToken":"rt-old","expiresAt":1000}}"#;
+    const ROTATED_CREDS: &str =
+        r#"{"claudeAiOauth":{"accessToken":"at-new","refreshToken":"rt-new","expiresAt":2000}}"#;
+    const BOOT_EMAIL: &str = "a@example.com";
+
+    /// A keychain whose deletes are refused while its reads and writes work:
+    /// a profile item that stays behind after a seed.
+    struct DeleteFailsKc {
+        inner: crate::keychain::DirKeychain,
+    }
+    impl crate::keychain::Keychain for DeleteFailsKc {
+        fn get(&self, s: &str, a: &str) -> crate::keychain::KcResult<Option<String>> {
+            crate::keychain::Keychain::get(&self.inner, s, a)
+        }
+        fn set(&self, s: &str, a: &str, p: &str) -> crate::keychain::KcResult<()> {
+            crate::keychain::Keychain::set(&self.inner, s, a, p)
+        }
+        fn delete(&self, _: &str, _: &str) -> crate::keychain::KcResult<()> {
+            Err(crate::keychain::KeychainError::Failed("delete refused".into()))
+        }
+    }
+
+    /// A macOS app whose slot 2 stores `SEED_CREDS`, with a session profile
+    /// seeded from it and `profile_item` in the profile's Keychain item.
+    /// Returns the app, the profile dir, and a plain handle on the fake
+    /// keychain directory for arranging and inspecting items.
+    fn bootstrappable_app(
+        root: &Path,
+        delete_fails: bool,
+        profile_item: Option<&str>,
+    ) -> (App, PathBuf, crate::keychain::DirKeychain) {
+        use crate::keychain::{DirKeychain, Keychain};
+        use crate::platform::Platform;
+        use crate::settings::Settings;
+        use crate::usage_store::UsageStore;
+        let paths = DataPaths::new(root.join("data"));
+        fs::create_dir_all(&paths.root).unwrap();
+        let kc_dir = root.join("kc");
+        let kc: Box<dyn Keychain> = if delete_fails {
+            Box::new(DeleteFailsKc { inner: DirKeychain::new(&kc_dir) })
+        } else {
+            Box::new(DirKeychain::new(&kc_dir))
+        };
+        let app = App {
+            platform: Platform::MacOs,
+            store: CredentialStore::new(Platform::MacOs, paths.clone(), kc),
+            usage: UsageStore::new(&paths.cache_dir),
+            settings: Settings::load(&paths.root),
+            paths,
+            verdicts: Default::default(),
+            session_login_looks: Default::default(),
+            ignored_logins: Default::default(),
+        };
+        app.store.write_backup("2", BOOT_EMAIL, SEED_CREDS).unwrap();
+        app.write_config_backup(
+            "2",
+            BOOT_EMAIL,
+            &json!({"oauthAccount": {"emailAddress": BOOT_EMAIL, "organizationUuid": ""}}).to_string(),
+        )
+        .unwrap();
+        let dir = session_dir(&app.paths, "2", BOOT_EMAIL);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": BOOT_EMAIL, "organizationUuid": ""}}).to_string(),
+        )
+        .unwrap();
+        fs::write(dir.join(".credentials.json"), SEED_CREDS).unwrap();
+        let plain = DirKeychain::new(&kc_dir);
+        if let Some(item) = profile_item {
+            plain
+                .set(
+                    &crate::store::keychain_service_name(&dir.display().to_string()),
+                    &crate::keychain::keychain_account_name(),
+                    item,
+                )
+                .unwrap();
+        }
+        (app, dir, plain)
+    }
+
+    fn profile_item(kc: &crate::keychain::DirKeychain, dir: &Path) -> Option<String> {
+        use crate::keychain::Keychain;
+        kc.get(
+            &crate::store::keychain_service_name(&dir.display().to_string()),
+            &crate::keychain::keychain_account_name(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn bootstrap_saves_the_profiles_newer_login_before_seeding() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, dir, kc) = bootstrappable_app(root.path(), false, Some(ROTATED_CREDS));
+        bootstrap(&app, &dir, "2", BOOT_EMAIL, "").unwrap();
+        assert_eq!(app.store.read_backup("2", BOOT_EMAIL), ROTATED_CREDS);
+        assert_eq!(fs::read_to_string(dir.join(".credentials.json")).unwrap(), ROTATED_CREDS);
+        assert_eq!(profile_item(&kc, &dir), None);
+    }
+
+    #[test]
+    fn a_seed_that_cannot_happen_keeps_the_profiles_login() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, dir, kc) = bootstrappable_app(root.path(), false, Some(ROTATED_CREDS));
+        app.write_config_backup("2", BOOT_EMAIL, "{}").unwrap();
+        let err = bootstrap(&app, &dir, "2", BOOT_EMAIL, "").unwrap_err();
+        assert!(err.message().contains("no stored config"), "{}", err.message());
+        assert_eq!(profile_item(&kc, &dir).as_deref(), Some(ROTATED_CREDS));
+    }
+
+    #[test]
+    fn a_newer_login_without_an_identity_stops_with_the_remedy() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, dir, kc) = bootstrappable_app(root.path(), false, Some(ROTATED_CREDS));
+        fs::remove_file(dir.join(".claude.json")).unwrap();
+        let err = bootstrap(&app, &dir, "2", BOOT_EMAIL, "").unwrap_err();
+        assert!(err.message().contains("cswap login 2"), "{}", err.message());
+        assert_eq!(profile_item(&kc, &dir).as_deref(), Some(ROTATED_CREDS));
+        assert_eq!(app.store.read_backup("2", BOOT_EMAIL), SEED_CREDS);
+    }
+
+    #[test]
+    fn an_unreadable_profile_item_is_not_seeded_over() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, dir, _) = bootstrappable_app(root.path(), false, Some(ROTATED_CREDS));
+        fs::write(root.path().join("kc/LOCKED"), "").unwrap();
+        let err = bootstrap(&app, &dir, "2", BOOT_EMAIL, "").unwrap_err();
+        assert!(err.message().contains("session profile's Keychain item cannot be read"), "{}", err.message());
+        assert!(err.message().contains("do not re-add"), "{}", err.message());
+        assert_eq!(fs::read_to_string(dir.join(".credentials.json")).unwrap(), SEED_CREDS);
+    }
+
+    #[test]
+    fn an_item_that_stays_with_another_login_stops_the_launch() {
+        let other = r#"{"claudeAiOauth":{"accessToken":"at-x","refreshToken":"rt-x","expiresAt":500}}"#;
+        let root = tempfile::tempdir().unwrap();
+        let (app, dir, _) = bootstrappable_app(root.path(), true, Some(other));
+        fs::write(dir.join(".credentials.json"), "seed-before").unwrap();
+        let err = bootstrap(&app, &dir, "2", BOOT_EMAIL, "").unwrap_err();
+        let service = crate::store::keychain_service_name(&dir.display().to_string());
+        assert!(err.message().contains("still holds another login"), "{}", err.message());
+        assert!(err.message().contains(&service), "{}", err.message());
+        assert!(is_session_stale(&dir));
+        assert_eq!(fs::read_to_string(dir.join(".credentials.json")).unwrap(), "seed-before");
+    }
+
+    #[test]
+    fn an_item_that_stays_with_the_stored_login_is_seeded() {
+        let root = tempfile::tempdir().unwrap();
+        let (app, dir, _) = bootstrappable_app(root.path(), true, Some(SEED_CREDS));
+        bootstrap(&app, &dir, "2", BOOT_EMAIL, "").unwrap();
+        assert_eq!(fs::read_to_string(dir.join(".credentials.json")).unwrap(), SEED_CREDS);
+    }
+
+    #[test]
+    fn invalidate_marks_stale_when_the_item_cannot_be_deleted() {
+        use crate::platform::Platform;
+        let root = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(root.path().join("data"));
+        let kc_dir = root.path().join("kc");
+        let store = CredentialStore::new(
+            Platform::MacOs,
+            paths.clone(),
+            Box::new(DeleteFailsKc { inner: crate::keychain::DirKeychain::new(&kc_dir) }),
+        );
+        let dir = root.path().join("2-a_example.com");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".credentials.json"), SEED_CREDS).unwrap();
+        invalidate_session_credentials(&store, &dir).unwrap();
+        assert!(!dir.join(".credentials.json").exists());
+        assert!(is_session_stale(&dir));
+
+        let store = CredentialStore::new(Platform::MacOs, paths, Box::new(crate::keychain::DirKeychain::new(&kc_dir)));
+        fs::write(dir.join(".credentials.json"), SEED_CREDS).unwrap();
+        invalidate_session_credentials(&store, &dir).unwrap();
+        assert!(!is_session_stale(&dir));
+    }
+
+    #[test]
+    fn sign_in_remedy_names_add_token_for_a_token_slot() {
+        assert_eq!(sign_in_remedy("2", "a@example.com"), "'cswap login 2'");
+        assert_eq!(
+            sign_in_remedy("3", "work-3@token.local"),
+            "'cswap add-token --slot 3 --email work-3@token.local' with a new token"
+        );
+    }
+
+    #[test]
+    fn session_details_name_the_pid_and_directory() {
+        let s = ClaudeSession { pid: 4242, cwd: "/work/tree".into(), entrypoint: "cli".into(), ..Default::default() };
+        let details = session_details(std::slice::from_ref(&s));
+        assert!(details.contains("PID 4242"), "{details}");
+        assert!(details.contains("/work/tree"), "{details}");
+        assert_eq!(session_details(&[]), "");
     }
 
     #[test]
