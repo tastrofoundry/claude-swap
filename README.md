@@ -124,8 +124,8 @@ On macOS and Linux, `cswap` or `cswap tui` opens the account overview and menu. 
 
 ```text
     1  work (work@example.com)   ● active   · Max
-       5h ━━━━━━━━━━━━━━━━━━━╸───────┃──  65%  resets 2h 47m · 20:39
-       7d ━━━━━━━━━━━━━━━━━━╸────────┃──  62%  resets 5d  (ahead of pace)
+       5h ███████████████████▌░░░░░░░┃░░  65%  resets 2h 47m · 20:39
+       7d ██████████████████▌░░░░░░░░┃░░  62%  resets 5d  (ahead of pace)
 
     2  personal (personal@example.com)   5h 18% · 7d 55% (ahead)
 
