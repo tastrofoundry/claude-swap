@@ -473,6 +473,19 @@ impl App {
         !entry.is_some_and(|entry| entry.token_dead(creds::credential_fingerprint(&stored).as_deref()))
     }
 
+    /// Whether the slot's stored login is past the end it records
+    /// (`refreshTokenExpiresAt`). A login recording no end is not ended.
+    pub fn login_ended(&self, roster: &Roster, num: &str) -> bool {
+        let email = roster.email(num);
+        let (stored, _) = self.store.read_backup_cached(num, &email);
+        creds::login_expires_at_epoch(&stored).is_some_and(|end| end <= crate::timefmt::now_epoch())
+    }
+
+    /// Slots whose stored login is past the end it records.
+    pub fn ended_login_numbers(&self, roster: &Roster) -> std::collections::HashSet<String> {
+        roster.sequence().into_iter().map(|n| n.to_string()).filter(|n| self.login_ended(roster, n)).collect()
+    }
+
     /// Slots in rotation order that can be switched to and are not disabled.
     pub fn switchable_numbers(&self, roster: &Roster) -> Vec<String> {
         let entries = self.usage.entries(&self.identities(roster), &[], crate::timefmt::now_epoch());
@@ -857,6 +870,37 @@ mod tests {
         // An earlier probe found this lineage not to be slot 2's.
         app.set_verdict(app.lineage_key(&roster, "2", "2@x.com", &App::fp(&live)), false);
         assert_eq!(app.stamp_slot(&roster, &live, &reads, Some("1")), None);
+    }
+
+    #[test]
+    fn only_a_passed_end_counts_as_ended() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        app.setup_directories().unwrap();
+        let now_ms = creds::now_ms();
+        let with_end = |token: &str, days: i64| {
+            json!({"claudeAiOauth": {
+                "accessToken": format!("at-{token}"), "refreshToken": format!("rt-{token}"),
+                "expiresAt": 9_999_999_999_000i64,
+                "refreshTokenExpiresAt": now_ms + days * 86_400_000,
+            }})
+            .to_string()
+        };
+        let mut roster = Roster::empty();
+        for (num, creds) in [
+            ("1", login("1", 9_999_999_999_000, None)),
+            ("2", with_end("2", -1)),
+            ("3", with_end("3", 4)),
+        ] {
+            roster.accounts_mut().insert(num.into(), json!({"email": format!("{num}@x.com")}));
+            app.write_account_credentials(num, &format!("{num}@x.com"), &creds).unwrap();
+        }
+        roster.set_sequence(vec![1, 2, 3]);
+        // Slot 1 records no end at all, which is not an end.
+        assert_eq!(app.ended_login_numbers(&roster), ["2".to_string()].into_iter().collect());
+        assert!(app.login_ended(&roster, "2"));
+        assert!(!app.login_ended(&roster, "1"));
+        assert!(!app.login_ended(&roster, "3"));
     }
 
     #[test]

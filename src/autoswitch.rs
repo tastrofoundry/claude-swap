@@ -1320,9 +1320,9 @@ impl<'a> Engine<'a> {
         self.absorb_limit_hits(&roster, &current, &state, now);
 
         let switchable = self.app.switchable_numbers(&roster);
-        let candidates: Vec<String> =
+        let mut candidates: Vec<String> =
             switchable.iter().filter(|n| **n != current && !quarantined.contains(*n)).cloned().collect();
-        let oauth_c: Vec<String> = candidates.iter().filter(|n| !roster.is_api_key(n)).cloned().collect();
+        let mut oauth_c: Vec<String> = candidates.iter().filter(|n| !roster.is_api_key(n)).cloned().collect();
         let apikey_c: Vec<String> = if self.settings.include_api_key_accounts {
             candidates.iter().filter(|n| roster.is_api_key(n)).cloned().collect()
         } else {
@@ -1330,6 +1330,12 @@ impl<'a> Engine<'a> {
         };
 
         let mut collected = self.collect_scheduled(&roster, &current, &oauth_c, &quarantined);
+        // An ended login is no target. The live one is not judged by its
+        // copy. Ended logins are still polled above: a poll takes over one
+        // renewed in a session, which is why this is asked only now.
+        let ended = self.app.ended_login_numbers(&roster);
+        oauth_c.retain(|n| !ended.contains(n));
+        candidates.retain(|n| !ended.contains(n));
         let (mut decisions, mut readings) = self.readings(&roster, &collected);
         self.active_next_poll = collected.entry(&current).next_poll_at;
         let current_lines = self.lines_for(&roster, &current);
