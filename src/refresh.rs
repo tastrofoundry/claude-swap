@@ -356,8 +356,10 @@ pub enum ActiveRefresh {
     Foreign,
     /// The refresh failed; `struck_fp` is set when the lineage is dead.
     Error { kind: String, struck_fp: Option<String> },
-    /// The successor reached the backup but not the live store.
-    LiveWriteFailed,
+    /// The successor reached the backup but not the live store. `posted`
+    /// says whether this pass sent the refresh POST (false for a plain
+    /// backup restore), for the usage store's attempt accounting.
+    LiveWriteFailed { posted: bool },
     /// The live store could not be read for certain under the locks, so
     /// nothing was spent.
     KeychainUnavailable,
@@ -584,11 +586,11 @@ pub fn refresh_active(
                 "The live store could not be read again before account {num}'s renewed login was written to \
                  it; it was left alone and the renewed login is in the slot's backup."
             ));
-            ActiveRefresh::LiveWriteFailed
+            ActiveRefresh::LiveWriteFailed { posted: !restore }
         }
         LiveStore::WriteFailed => {
             log::error(format!("Refreshed active account {num} but could not write the live login"));
-            ActiveRefresh::LiveWriteFailed
+            ActiveRefresh::LiveWriteFailed { posted: !restore }
         }
     }
 }
