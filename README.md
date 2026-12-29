@@ -124,8 +124,8 @@ On macOS and Linux, `cswap` or `cswap tui` opens the account overview and menu. 
 
 ```text
     1  work (work@example.com)   ● active   · Max
-       5h ███████████████████▌░░░░░░░┃░░  65%  resets 2h 47m · 20:39
-       7d ██████████████████▌░░░░░░░░┃░░  62%  resets 5d  (ahead of pace)
+       5h ━━━━━━━━━━━━━━━━━━━╸───────┃──  65%  resets 2h 47m · 20:39
+       7d ━━━━━━━━━━━━━━━━━━╸────────┃──  62%  resets 5d  (ahead of pace)
 
     2  personal (personal@example.com)   5h 18% · 7d 55% (ahead)
 
@@ -273,7 +273,6 @@ Different in this port:
 | `cswap upgrade` | prints the upgrade command for each install channel; no self-update |
 | Setup-token usage via probe requests (`usage.headerProbe`, `usage.fableProbe`) | not ported; setup-token accounts show `usage unavailable`. Readings the Python tool cached this way are still understood |
 | History kept by a session profile from before sharing existed | left where it is with a notice, rather than merged into `~/.claude` |
-| Terminal theme | `ui.theme auto` uses the dark palette instead of probing the terminal background |
 | Roster edits (`alias`, `threshold`, `disable`, `add`, …) | take the data-directory lock, so they cannot race a running `cswap auto` |
 | Restoring the active login from its stored copy | a live login on an unknown lineage is kept in a safety copy first, instead of being replaced outright |
 | `list --cached`, `status --cached` | new: strictly read-only |

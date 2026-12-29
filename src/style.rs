@@ -28,9 +28,9 @@ pub fn color_enabled() -> bool {
     })
 }
 
-/// Select the palette. `auto` reads as dark: probing the terminal background
-/// costs a round trip on every start, and the dark palette is legible on
-/// both.
+/// Select the palette from a resolved theme name (`light` or `dark`;
+/// `appearance` turns the `ui.theme` setting, `auto` included, into one
+/// of those before this is called).
 pub fn set_theme(theme: &str) {
     LIGHT.store(theme == "light", Ordering::Relaxed);
 }

@@ -302,6 +302,13 @@ impl Input {
 pub fn run(app: &App, mode: Mode, interval: Option<f64>) -> Result<i32> {
     let mut events = Events::new()?;
     autoswitch::start_dashboard();
+    // Sense the terminal background while stdin is still in cooked mode,
+    // before the screen takes it over — always, so cycling the theme to
+    // `auto` later works even when the starting theme is explicit. Then
+    // drain any late reply so it isn't reissued as keystrokes.
+    let _ = crate::appearance::detect_terminal_background();
+    style::set_theme(crate::appearance::resolve_theme(&app.settings.get_string("ui.theme")).name());
+    crate::appearance::drain_stdin();
     let mut screen = Screen::enter()?;
     let mut settings = AutoSettings::from(&app.settings);
     if let Some(v) = interval {
@@ -656,15 +663,15 @@ mod tests {
         let extent = |figure: &str| -> (f64, usize) {
             let line = frame
                 .iter()
-                .find(|s| s.contains(figure) && s.chars().any(|c| "█▌░".contains(c)))
+                .find(|s| s.contains(figure) && s.chars().any(|c| "━╸─".contains(c)))
                 .unwrap_or_else(|| panic!("no bar row with {figure} in {frame:?}"));
-            let cells: Vec<char> = line.chars().filter(|c| "█▌░┃".contains(*c)).collect();
+            let cells: Vec<char> = line.chars().filter(|c| "━╸─┃".contains(*c)).collect();
             (
                 cells
                     .iter()
                     .map(|c| match c {
-                        '█' => 1.0,
-                        '▌' => 0.5,
+                        '━' => 1.0,
+                        '╸' => 0.5,
                         _ => 0.0,
                     })
                     .sum(),

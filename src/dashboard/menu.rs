@@ -170,7 +170,7 @@ impl Menu {
                     false,
                 )?;
                 v.theme = settings::Settings::load(&app.paths.root).get_string("ui.theme");
-                style::set_theme(&v.theme);
+                style::set_theme(crate::appearance::resolve_theme(&v.theme).name());
             }
             Self::Toggle | Self::Remove => {
                 let row = &v.rows[v.cursor];

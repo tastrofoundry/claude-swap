@@ -6,6 +6,7 @@
 
 mod accounts;
 mod app;
+mod appearance;
 mod autoswitch;
 mod cli;
 mod collect;
