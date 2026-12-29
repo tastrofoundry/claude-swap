@@ -123,8 +123,15 @@ fn record_error(num: &str, error: FetchError) -> FetchRecord {
 }
 
 const DEAD: [&str; 2] = ["invalid_grant", "no_refresh_token"];
-const DETERMINISTIC: [&str; 6] =
-    ["store-unmirrored", "invalid_client", "consume-busy", "stash-unreadable", "stash-write-failed", "live-login"];
+const DETERMINISTIC: [&str; 7] = [
+    "store-unmirrored",
+    "invalid_client",
+    "consume-busy",
+    "stash-unreadable",
+    "stash-write-failed",
+    "foreign-lineage",
+    "live-login",
+];
 
 /// Fetch usage with a credential. `refreshable` lets a token the server
 /// refused be renewed through the slot's consume gate.

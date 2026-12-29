@@ -1118,7 +1118,7 @@ impl<'a> Engine<'a> {
                 _,
                 Some(
                     kind @ ("store-unmirrored" | "invalid_client" | "stash-unreadable" | "stash-write-failed"
-                    | "consume-busy"),
+                    | "foreign-lineage" | "consume-busy"),
                 ),
             ) => kind.into(),
             _ => "transient".into(),
@@ -1584,7 +1584,11 @@ impl<'a> Engine<'a> {
         let left = (active.headroom, active.recovery_ts(true, decided_now));
         let mut transient = false;
         let mut systemic: Option<&'static str> = None;
-        const SYSTEMIC: [(&str, &str); 5] = [
+        // Freshen refusals that are not network trouble, most actionable
+        // first. The tick reports only one of them, and the order decides
+        // which, because reporting the wrong one is how a cause needing a
+        // human hides behind one that clears itself.
+        const SYSTEMIC: [(&str, &str); 6] = [
             ("store-unmirrored", "CLAUDE_SECURESTORAGE_CONFIG_DIR is set — unset it or run cswap from a normal shell"),
             ("invalid_client", "cswap's OAuth client was rejected — systemic, not this account"),
             (
@@ -1595,6 +1599,11 @@ impl<'a> Engine<'a> {
             (
                 "stash-write-failed",
                 "a set-aside refreshed login could not be written back; fix the storage failure, then retry",
+            ),
+            (
+                "foreign-lineage",
+                "a slot's stored login is confirmed another account's: log in to that slot's account, then run \
+                 `cswap add --slot` with its number",
             ),
             ("consume-busy", "another cswap surface holds the slot — retries next pass"),
         ];
@@ -2233,6 +2242,16 @@ mod tests {
         let roster = roster_slot_two();
         let outcome = crate::oauth::RefreshOutcome::failed("stash-write-failed");
         assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "stash-write-failed");
+    }
+
+    #[test]
+    fn a_login_of_another_account_is_not_reported_as_network_trouble() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let mut engine = engine_with(&app, "best");
+        let roster = roster_slot_two();
+        let outcome = crate::oauth::RefreshOutcome::failed("foreign-lineage");
+        assert_eq!(engine.freshen_outcome(&roster, "2", &outcome), "foreign-lineage");
     }
 
     #[test]

@@ -171,7 +171,7 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
     };
 
     // Local reads under cswap's lock; never the POST.
-    let (refresh_input, consumed_fp) = {
+    let (refresh_input, consumed_fp, condemned) = {
         let Ok(_lock) = FileLock::acquire(&app.paths.lock_file) else {
             return RefreshOutcome::failed("transient");
         };
@@ -220,7 +220,11 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
             return RefreshOutcome::failed("wrong-account");
         }
         let consumed = fp(&input);
-        (input, consumed)
+        // A lineage an identity lookup in this process already confirmed is
+        // another account's is never spent: spending it would log that
+        // account out to renew a login this slot must not hold.
+        let condemned = app.confirmed_foreign(&roster, num, email, &App::fp(&input));
+        (input, consumed, condemned)
     };
 
     // Someone already refreshed since the caller's read: use that, no POST.
@@ -244,6 +248,10 @@ pub fn consume_backup_grant(app: &App, num: &str, email: &str, snapshot: &str) -
             return RefreshOutcome { error: Some("live-login".into()), consumed_fp, ..Default::default() };
         }
         _ => {}
+    }
+
+    if condemned {
+        return RefreshOutcome { error: Some("foreign-lineage".into()), consumed_fp, ..Default::default() };
     }
 
     log::info(format!("Refresh starting for account {num} ({}).", fp19(&consumed_fp)));
@@ -490,6 +498,9 @@ pub fn refresh_active(
         (backup.clone(), true)
     } else {
         let input_fp = fp(&refresh_input);
+        if app.confirmed_foreign(roster, num, email, &App::fp(&refresh_input)) {
+            return ActiveRefresh::Error { kind: "foreign-lineage".into(), struck_fp: None };
+        }
         log::info(format!("Refresh starting for active account {num} ({}).", fp19(&input_fp)));
         let outcome = oauth::refresh(&refresh_input, oauth::ACTIVE_REFRESH_TIMEOUT);
         match (outcome.credentials, outcome.error.as_deref()) {
