@@ -1119,6 +1119,47 @@ fn bars_read_at_the_extremes_without_colour() {
     assert!((near - (99.0 / 100.0 * 30.0 - 1.0)).abs() <= 0.5, "{out}");
 }
 
+#[test]
+fn bars_track_a_small_partial_and_a_climbing_window_on_list_and_status() {
+    // The rest of the controlled set, through the real binary on both row
+    // surfaces: a 3% window shows just its leading half cell (never a
+    // full-looking bar), a 74% window stops well short of the switch tick,
+    // and only the slim upstream glyphs ever appear.
+    let Fleet { sb, .. } = two_accounts("linux");
+    let (five, seven) = (now() + 2 * 3600, now() + 3 * 86400);
+    serve_usage(&sb, "at-a1", (3.0, five), (74.0, seven));
+    serve_usage(&sb, "at-b1", (3.0, five), (74.0, seven));
+    sb.ok(&["list", "--json"]);
+    let extent = |out: &str, figure: &str| -> (f64, usize) {
+        let line = out
+            .lines()
+            .find(|l| l.contains(figure) && l.chars().any(|c| "━╸─".contains(c)))
+            .unwrap_or_else(|| panic!("no bar row with {figure} in:\n{out}"));
+        let cells: Vec<char> = line.chars().filter(|c| "━╸─┃".contains(*c)).collect();
+        (
+            cells
+                .iter()
+                .map(|c| match c {
+                    '━' => 1.0,
+                    '╸' => 0.5,
+                    _ => 0.0,
+                })
+                .sum(),
+            cells.len(),
+        )
+    };
+    let surfaces = [on_terminal(&sb, 100, &["list", "--cached"]), on_terminal(&sb, 100, &["status", "--cached"])];
+    for out in &surfaces {
+        assert!(!out.contains('█') && !out.contains('░') && !out.contains('▌'), "{out}");
+        let (small, width) = extent(out, "  3%");
+        assert_eq!(width, 30, "{out}");
+        assert!((small - 3.0 / 100.0 * 30.0).abs() <= 0.5, "{out}");
+        assert!(small <= 1.0, "{out}");
+        let (climbing, _) = extent(out, " 74%");
+        assert!((climbing - 74.0 / 100.0 * 30.0).abs() <= 0.5, "{out}");
+    }
+}
+
 /// The emails of a listing's account headers, in the order they print.
 fn listed(out: &str) -> Vec<&str> {
     out.lines()

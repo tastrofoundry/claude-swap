@@ -666,7 +666,7 @@ mod tests {
         v.rows[1]["usage"] = json!({"fiveHour": {"pct": 100.0}, "sevenDay": {"pct": 99.0}});
         let frame: Vec<String> = v.render((100, 30)).iter().map(|s| fit(s, usize::MAX)).collect();
         assert!(frame.iter().any(|s| s.contains("watching all accounts")), "{frame:?}");
-        let extent = |figure: &str| -> (f64, usize) {
+        let extent = |frame: &[String], figure: &str| -> (f64, usize) {
             let line = frame
                 .iter()
                 .find(|s| s.contains(figure) && s.chars().any(|c| "━╸─".contains(c)))
@@ -684,12 +684,20 @@ mod tests {
                 cells.len(),
             )
         };
-        let (zero, width) = extent("  0%");
+        let (zero, width) = extent(&frame, "  0%");
         assert_eq!(zero, 0.0, "{frame:?}");
-        let (part, _) = extent(" 39%");
+        let (part, _) = extent(&frame, " 39%");
         assert!((part - 39.0 / 100.0 * width as f64).abs() <= 0.5, "{frame:?}");
-        let (full, _) = extent("100%");
+        let (full, _) = extent(&frame, "100%");
         assert_eq!(full, width as f64 - 1.0, "{frame:?}");
+        // The rest of the controlled set: a small partial reads near-empty
+        // and a climbing window stops short of the tick.
+        v.rows[0]["usage"] = json!({"fiveHour": {"pct": 3.0}, "sevenDay": {"pct": 74.0}});
+        let frame: Vec<String> = v.render((100, 30)).iter().map(|s| fit(s, usize::MAX)).collect();
+        let (small, _) = extent(&frame, "  3%");
+        assert!((small - 3.0 / 100.0 * width as f64).abs() <= 0.5 && small <= 1.0, "{frame:?}");
+        let (climbing, _) = extent(&frame, " 74%");
+        assert!((climbing - 74.0 / 100.0 * width as f64).abs() <= 0.5, "{frame:?}");
     }
 
     #[test]
