@@ -2,7 +2,7 @@
 
 A fast multi-account switcher for Claude Code, in a single binary.
 
-`cswap` is a Rust port of [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol. It targets the shared data formats of [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/releases/tag/v1.9.0). Existing accounts, aliases, settings and usage readings are available without importing them. See [compatibility](#compatibility-with-claude-swap) for differences.
+`cswap` is a Rust port of [claude-swap](https://github.com/realiti4/claude-swap) by Onur Cetinkol. It targets the shared data formats of [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/releases/tag/v1.9.0) and tracks the upstream fixes merged since then (through upstream `57c4cd1` in this release; see the CHANGELOG). Existing accounts, aliases, settings and usage readings are available without importing them. See [compatibility](#compatibility-with-claude-swap) for differences.
 
 - Switch between Claude accounts without logging out.
 - See every account's plan, 5-hour and 7-day usage and reset times at a glance.
@@ -35,7 +35,7 @@ uvx --from cswap-rust cswap  # or run it without installing
 uv tool upgrade cswap-rust   # upgrade later (`cswap upgrade` lists every channel)
 ```
 
-(The `cswap-rust` package goes live on PyPI with the 0.3.0 release.)
+(The `cswap-rust` package has been live on PyPI since the 0.3.0 release.)
 
 With Cargo (Rust 1.89 or newer):
 

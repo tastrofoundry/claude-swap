@@ -1,6 +1,6 @@
 [package]
 name = "cswap"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 rust-version = "1.89"
 description = "Fast multi-account switcher for Claude Code: a single-binary Rust port of claude-swap"
