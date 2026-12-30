@@ -101,6 +101,56 @@ fn os_username() -> Option<String> {
     }
 }
 
+/// One stamped file: `(name, inode, mtime seconds, mtime nanoseconds, size)`.
+pub type StampEntry = (String, u64, i64, i64, u64);
+/// A stamp of a keychain directory: the directory and its stamped files.
+pub type KeychainStamp = (std::path::PathBuf, Vec<StampEntry>);
+
+/// `(inode, mtime seconds, mtime nanoseconds, size)` of one path, for
+/// callers gating work on "did it move". `None` when it cannot be stated.
+pub fn file_stamp(path: &std::path::Path) -> Option<(u64, i64, i64, u64)> {
+    let meta = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some((meta.ino(), meta.mtime(), meta.mtime_nsec(), meta.len()))
+    }
+    #[cfg(not(unix))]
+    {
+        let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
+        Some((0, modified.as_secs() as i64, modified.subsec_nanos() as i64, meta.len()))
+    }
+}
+
+/// A stamp of the `*.keychain*` files under `root` (so a non-login default
+/// keychain counts too): every write to a keychain moves a file's mtime
+/// (size alone does not, measured upstream). The data-protection keychain
+/// (`~/Library/Keychains/<uuid>/`) is not stamped: `security` reaches it
+/// only for items stored with that flag, which this tool never does.
+/// `None` where there is no stat-able keychain file.
+pub fn keychain_stamp_at(root: &std::path::Path) -> Option<KeychainStamp> {
+    let mut files: Vec<StampEntry> = Vec::new();
+    for entry in std::fs::read_dir(root).ok()? {
+        let entry = entry.ok()?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.contains(".keychain") {
+            continue;
+        }
+        let (ino, sec, nsec, size) = file_stamp(&entry.path())?;
+        files.push((name, ino, sec, nsec, size));
+    }
+    if files.is_empty() {
+        return None;
+    }
+    files.sort();
+    Some((root.to_path_buf(), files))
+}
+
+/// [`keychain_stamp_at`] for the login keychains directory of this user.
+pub fn keychain_stamp() -> Option<KeychainStamp> {
+    keychain_stamp_at(&crate::paths::home_dir().join("Library").join("Keychains"))
+}
+
 /// Run `security` with a hard timeout.
 fn run_security(args: &[&str], stdin: Option<&str>, what: &str) -> KcResult<ProcOutput> {
     let mut command = Command::new(SECURITY);
@@ -302,6 +352,23 @@ pub fn system_keychain() -> Box<dyn Keychain> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_stamp_moves_with_a_keychain_file_and_ignores_the_rest() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(keychain_stamp_at(dir.path()), None);
+        std::fs::write(dir.path().join("notes.txt"), "x").unwrap();
+        assert_eq!(keychain_stamp_at(dir.path()), None);
+        let kc = dir.path().join("login.keychain-db");
+        std::fs::write(&kc, "x").unwrap();
+        let before = keychain_stamp_at(dir.path()).expect("a keychain file stamps");
+        std::fs::write(dir.path().join("notes.txt"), "changed").unwrap();
+        assert_eq!(keychain_stamp_at(dir.path()), Some(before.clone()));
+        std::fs::write(&kc, "changed").unwrap();
+        assert_ne!(keychain_stamp_at(dir.path()), Some(before));
+        std::fs::remove_file(&kc).unwrap();
+        assert_eq!(keychain_stamp_at(dir.path()), None);
+    }
 
     #[test]
     fn quoting_escapes_quotes_and_backslashes() {

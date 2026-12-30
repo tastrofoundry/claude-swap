@@ -387,6 +387,7 @@ pub fn run(app: &App, mode: Mode, interval: Option<f64>) -> Result<i32> {
                 style::prompt("Press Enter to return to the menu ");
                 screen = Screen::enter()?;
                 view.home();
+                app.invalidate_snapshot();
                 view.reload(app, true)?;
                 action = Action::Draw;
             }
@@ -430,6 +431,7 @@ pub fn run(app: &App, mode: Mode, interval: Option<f64>) -> Result<i32> {
                 Ok(None) => "No change".into(),
                 Err(e) => e.message(),
             };
+            app.invalidate_snapshot();
             view.reload(app, true)?;
         } else if action == Action::Refresh {
             let cached = !view.mode.can_switch();
@@ -467,6 +469,10 @@ pub fn run(app: &App, mode: Mode, interval: Option<f64>) -> Result<i32> {
             for &byte in &buf[..n] {
                 if let Some(key) = input.feed(byte) {
                     action = view.key(key);
+                    if action == Action::Refresh {
+                        // A refresh the user asks for always reads the store.
+                        app.invalidate_snapshot();
+                    }
                     if action != Action::Draw || view.confirm {
                         break;
                     }

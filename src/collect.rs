@@ -42,6 +42,7 @@ pub enum Scope {
 }
 
 /// Everything one pass learned.
+#[derive(Clone)]
 pub struct Collected {
     pub entries: HashMap<String, UsageEntry>,
     /// The slot of the live login, if it is managed.
@@ -834,6 +835,7 @@ mod tests {
             verdicts: Default::default(),
             session_login_looks: Default::default(),
             ignored_logins: Default::default(),
+            snapshot_cache: Default::default(),
         }
     }
 

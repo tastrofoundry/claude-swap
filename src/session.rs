@@ -1569,6 +1569,7 @@ mod tests {
             verdicts: Default::default(),
             session_login_looks: Default::default(),
             ignored_logins: Default::default(),
+            snapshot_cache: Default::default(),
         }
     }
 
@@ -1702,6 +1703,7 @@ mod tests {
             verdicts: Default::default(),
             session_login_looks: Default::default(),
             ignored_logins: Default::default(),
+            snapshot_cache: Default::default(),
         };
         app.store.write_backup("2", BOOT_EMAIL, SEED_CREDS).unwrap();
         app.write_config_backup(

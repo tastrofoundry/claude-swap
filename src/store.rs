@@ -230,6 +230,9 @@ pub struct CredentialStore {
     kc: Box<dyn Keychain>,
     state: Mutex<KcState>,
     backup_cache: Mutex<BackupReadCache>,
+    /// Where keychain files are stamped from (change detection for the
+    /// display caches); `$HOME/Library/Keychains` in production.
+    stamp_root: PathBuf,
 }
 
 pub fn approve_api_key(cfg: &mut Object, api_key: &str) {
@@ -258,7 +261,19 @@ impl CredentialStore {
             kc,
             state: Mutex::new(KcState::default()),
             backup_cache: Mutex::new(BackupReadCache::default()),
+            stamp_root: paths::home_dir().join("Library").join("Keychains"),
         }
+    }
+
+    /// The change stamp of this store's keychain files, or `None` where
+    /// there is none to stamp (not macOS, or unreadable).
+    pub fn keychain_stamp(&self) -> Option<crate::keychain::KeychainStamp> {
+        crate::keychain::keychain_stamp_at(&self.stamp_root)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_stamp_root_for_test(&mut self, root: PathBuf) {
+        self.stamp_root = root;
     }
 
     fn st(&self) -> std::sync::MutexGuard<'_, KcState> {
