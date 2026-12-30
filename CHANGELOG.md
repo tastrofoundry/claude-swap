@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+## 0.3.1
+
+Restores the thin upstream usage bars with terminal-background sensing, and brings in the upstream fixes merged since 0.3.0’s baseline — through [claude-swap](https://github.com/realiti4/claude-swap) `53550e3` and then `57c4cd1`. Install names are unchanged: the PyPI distribution is `cswap-rust` and the Cargo package and command remain `cswap`. The known gaps listed under 0.3.0 are unchanged.
+
+### Dashboard
+
+- Restored the thin upstream-style usage bars (`━`/`╸` on a `─` track with the `┃` threshold tick) in `list`, `status` and the watch/dashboard cards, replacing 0.3.0’s block glyphs. Widths, severity colours, half-cell precision and the plain piped layout are unchanged.
+- `ui.theme=auto` now senses the terminal background (OSC 11 + DA1, fail-safe to dark) before choosing a palette, fixing the light-background case where the empty track was painted near-black and 0% looked full. Explicit `dark`/`light` never probe, and nothing probes for `--json`, piped output, `run`/`rc`/`pin`, multiplexers without passthrough, or non-terminal output; `ui.theme=light` remains the override there.
+
+### Upstream fixes through 53550e3
+
+- `add --slot` (and `add-token`) now store the new login before deleting the old one: credentials, config and roster are published first, the previous login is restored on failure, case-only email changes are refused, and a cleanup error after publishing is logged rather than reported as failure.
+- A login confirmed to belong to another lineage is named as such (`foreign-lineage`) by auto-switch and `cswap run` instead of being blamed on the network, and is refused before a refresh is spent on it.
+- When a login read during a macOS Keychain failure cannot be verified and so is not saved, that is now logged once (fingerprint head only, never credential bytes).
+- Automatic switching and `switch` rotation/`best` now pass over an account whose login has ended, naming the remedy (`cswap login N`); an explicit `switch N` is unchanged, and ended accounts are still polled so a session-renewed login can rejoin the same tick.
+- Every token-refresh request is logged with its account, result and duration; the transient cause carries only the status and sanitised `retry-after`/`x-request-id` headers — never response bodies or tokens.
+- Each auto-switch tick now reads every account whose usage is due, backed by a shared attempts ledger that caps usage reads at 28 per hour (rows without the new field, from either tool, read as zero attempts and stay eligible).
+
+### Upstream session and login fixes through 57c4cd1
+
+- `cswap run` saves a session profile’s newer login before it writes the profile again, so a token the session refreshed is not overwritten; if that login cannot be saved or read, the launch stops with a sign-in remedy instead.
+- A read that cannot see an account’s stored login no longer decides the login is dead: quarantine is struck only on a confirmed verdict, with backoff and any live lease preserved.
+- A quarantine now follows its account when the account moves to another slot (matched by account and organisation ids), instead of staying behind on the old slot.
+- On macOS, an unchanged account store is not re-read for the dashboard’s display snapshot, and a saved login already read is kept for display while the Keychain has not changed. Every fetch, refresh and switch still reads fresh; a manual refresh, switch or account edit invalidates the snapshot.
+- `cswap run` leaves a running session’s login alone when the login check fails or cannot confirm the account, joining the profile only on a confirmed match.
+
+### Skipped upstream work and coverage
+
+- Not ported: the menu-bar “Quit waits for a running refresh or switch” change (#825) — this build has no menu-bar app. The related cache-invalidation one-liners for the menu bar/Textual app map to the dashboard’s refresh/switch/edit invalidation above.
+- Regression coverage now pins the slim bar’s glyph set and filled extent at 0/3/39/74/99/100% on `list`, `status` and the watch cards, so neither the block glyphs nor the dark-palette-on-light track can return unnoticed.
+
 ## 0.3.0
 
 Tracks [claude-swap 1.9.0](https://github.com/realiti4/claude-swap/tree/v1.9.0) and the nine upstream fixes that followed it, adds the keyboard dashboard, and restores upstream’s auto-switch defaults. This is the first release also distributed as a PyPI wheel (`uv tool install cswap-rust`), a crates.io crate (`cargo install cswap`) and prebuilt GitHub release binaries; see the README install section.
