@@ -373,6 +373,11 @@ fn validate_import(roster: &Roster, accounts: &[Value]) -> Result<Vec<Incoming>>
 
 /// Whether a slot is quarantined for a dead refresh token, with the strike
 /// still binding the credential it stores.
+///
+/// [`entry_token_dead`](crate::collect::entry_token_dead) can also answer
+/// "cannot determine": the import and `cswap login` without a number
+/// overwrite the slot on `true`, and `switch` skips it, so that answer
+/// coerces to `false` here — we cannot see it, so we cannot condemn it.
 pub fn slot_token_dead(app: &App, roster: &Roster, num: &str) -> bool {
     let email = roster.email(num);
     let org = roster.org_uuid(num);
@@ -381,14 +386,26 @@ pub fn slot_token_dead(app: &App, roster: &Roster, num: &str) -> bool {
     if entry.auth_dead_strikes < crate::usage_store::AUTH_DEAD_STRIKES {
         return false;
     }
-    let (stored, unreadable) = if app.current_slot(roster).as_deref() == Some(num) {
+    // The backup is a stored source on BOTH paths: directly when idle, and
+    // as the verdict's second source when active. When idle, an unreadable
+    // one would read as "dead" and the caller would replace or skip a
+    // healthy slot.
+    let (backup, unreadable) = app.store.read_backup_ex(num, &email);
+    if unreadable {
+        return false;
+    }
+    // The stored source: the LIVE credential for the active slot, the
+    // backup otherwise. A failed live read (`value` is `None`) must not
+    // collapse to "", whose `None` fingerprint binds unconditionally.
+    let is_active = app.current_slot(roster).as_deref() == Some(num);
+    let (stored, degraded) = if is_active {
         let live = app.store.read_active();
-        (live.value.clone().unwrap_or_default(), live.value.is_none() || live.keychain_unavailable)
+        let Some(value) = live.value else { return false };
+        (value, live.keychain_unavailable || live.degraded)
     } else {
-        app.store.read_backup_ex(num, &email)
+        (backup, false)
     };
-    // An unreadable credential is not evidence of a dead one.
-    !unreadable && entry.token_dead(creds::credential_fingerprint(&stored).as_deref())
+    crate::collect::entry_token_dead(app, &entry, num, &email, &stored, is_active, degraded).unwrap_or(false)
 }
 
 /// `cswap import <PATH|-> [--force]`.

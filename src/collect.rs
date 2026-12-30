@@ -309,6 +309,84 @@ fn fetch_active(
     }
 }
 
+/// Fingerprint-bound dead verdict against EVERY stored source.
+///
+/// `Some(true)`: confirmed dead. `Some(false)`: confirmed not dead. `None`:
+/// could not determine — when no stored source could be examined (backup
+/// unreadable, or the live bytes withheld by a degraded active read),
+/// "still struck" and "healed by a re-login we cannot see" are
+/// observationally identical. Guessing either way is wrong for the other
+/// case: `true` condemns an already-healed slot, `false` lets a caller's
+/// heal branch erase a strike that may still hold. Callers treat `None` as
+/// neither.
+///
+/// For an idle slot `stored` is the backup, the only source a strike can
+/// bind to. The active slot has two: `stored` is the live credential, but
+/// the fetch path's recovery can save and spend the BACKUP, so the strike
+/// holds while ANY stored source still matches the struck generation.
+/// Holding needs no read beyond `stored`; healing always re-reads the
+/// backup fresh, because `stored` may be display-cached and a stale
+/// fingerprint may only ever over-hold, never heal. A degraded read is not
+/// "no source" — it is a source nobody looked at — so the degraded guard
+/// stays above the no-source closing branch.
+pub(crate) fn entry_token_dead(
+    app: &App,
+    entry: &UsageEntry,
+    num: &str,
+    email: &str,
+    stored: &str,
+    is_active: bool,
+    active_read_degraded: bool,
+) -> Option<bool> {
+    if !entry.token_dead(None) {
+        return Some(false);
+    }
+    // A degraded active read's bytes may be a superseded generation, so
+    // they are not examined at all. Empty live bytes confirm nothing
+    // either: their fingerprint is `None`, which binds unconditionally.
+    // An idle slot's empty backup keeps confirming — there `stored` IS the
+    // only source, and nothing is at stake in replacing it.
+    if (!stored.is_empty() || !is_active)
+        && !(is_active && active_read_degraded)
+        && entry.token_dead(creds::credential_fingerprint(stored).as_deref())
+    {
+        return Some(true);
+    }
+    let (backup, unreadable) = app.store.read_backup_ex(num, email);
+    if unreadable {
+        return None;
+    }
+    // The backup was read successfully and is not the degraded bytes, so a
+    // match here confirms dead on its own, before any ambiguity verdict.
+    if !backup.is_empty() && entry.token_dead(creds::credential_fingerprint(&backup).as_deref()) {
+        return Some(true);
+    }
+    if is_active && active_read_degraded {
+        return None;
+    }
+    if stored.is_empty() && backup.is_empty() {
+        // No stored source exists: both reads succeeded and found nothing,
+        // so answer the raw strike count.
+        return Some(true);
+    }
+    Some(false)
+}
+
+/// Whether a quarantined active slot's live login is a usable credential of
+/// another generation than the struck one. Such a slot is offered a fetch
+/// despite its strike; the fetch saves the new login to the backup first.
+/// False for an incomplete, expired or expiry-less live credential, for a
+/// degraded read, and for a strike recorded without a fingerprint.
+fn active_login_replaced(entry: &UsageEntry, live: &str, degraded: bool) -> bool {
+    if degraded || !creds::has_oauth_token_pair(live) {
+        return false;
+    }
+    if creds::access_token_expires_at_ms(live).is_none() || creds::is_access_token_expired(live) {
+        return false;
+    }
+    !entry.token_dead(creds::credential_fingerprint(live).as_deref())
+}
+
 /// A look at a quarantined slot's session profile is reused this long,
 /// whichever way it went.
 const SESSION_LOGIN_RECHECK: Duration = Duration::from_secs(60);
@@ -497,7 +575,9 @@ pub fn collect_accounts(
     let mut entries = app.usage.entries(&identities, &inputs.models, now);
 
     // Dead refresh tokens: quarantined until the credential is replaced.
+    let active_degraded = active.as_ref().is_some_and(|a| a.keychain_unavailable || a.degraded);
     let mut healed: Identities = HashMap::new();
+    let mut relogged: HashSet<String> = HashSet::new();
     for num in &numbers {
         if sentinels.contains_key(num) {
             continue;
@@ -507,34 +587,63 @@ pub fn collect_accounts(
             continue;
         }
         let credentials = stored.get(num).map(String::as_str).unwrap_or("");
-        if entry.token_dead(creds::credential_fingerprint(credentials).as_deref()) {
-            // A `/login` or a refresh inside the slot's session profile
-            // leaves the profile holding a good login while the backup stays
-            // struck. Nothing else would ever look: a quarantined slot never
-            // reaches the fetch path, where profiles are normally adopted.
-            let may_fetch = match scope {
-                Scope::All => true,
-                Scope::Only(set) => set.contains(num),
-                Scope::None => false,
-            };
-            let renewed = (may_fetch && Some(num) != active_num.as_ref())
-                .then(|| take_up_session_login(app, roster, num, &entry))
-                .flatten();
-            match (renewed, identities.get(num)) {
-                (Some(fresh), Some(identity)) => {
-                    stored.insert(num.clone(), fresh);
-                    healed.insert(num.clone(), identity.clone());
+        let is_active = Some(num) == active_num.as_ref();
+        match entry_token_dead(app, &entry, num, &roster.email(num), credentials, is_active, active_degraded) {
+            Some(true) => {
+                if is_active && active_login_replaced(&entry, credentials, active_degraded) {
+                    // A new live login is waiting to be saved for this slot:
+                    // offered a fetch despite its strike below.
+                    relogged.insert(num.clone());
+                    continue;
                 }
-                _ => {
-                    sentinels.insert(num.clone(), SENTINEL_RELOGIN.into());
+                // A `/login` or a refresh inside the slot's session profile
+                // leaves the profile holding a good login while the backup stays
+                // struck. Nothing else would ever look: a quarantined slot never
+                // reaches the fetch path, where profiles are normally adopted.
+                let may_fetch = match scope {
+                    Scope::All => true,
+                    Scope::Only(set) => set.contains(num),
+                    Scope::None => false,
+                };
+                let renewed =
+                    (may_fetch && !is_active).then(|| take_up_session_login(app, roster, num, &entry)).flatten();
+                match (renewed, identities.get(num)) {
+                    (Some(fresh), Some(identity)) => {
+                        stored.insert(num.clone(), fresh);
+                        healed.insert(num.clone(), identity.clone());
+                    }
+                    _ => {
+                        sentinels.insert(num.clone(), SENTINEL_RELOGIN.into());
+                    }
                 }
             }
-        } else if let Some(identity) = identities.get(num) {
-            // The struck generation is gone (a new login replaced it).
-            healed.insert(num.clone(), identity.clone());
+            // Cannot determine: do not confirm the strike (it condemns an
+            // already-healed slot) and do not heal it (it erases one that may
+            // still hold). A new live login waits too, because an unreadable
+            // backup is not written over. No sentinel, so the last-good
+            // reading keeps serving; recovery is the next readable backup
+            // read (after a degraded live read, the next clean one).
+            None => {}
+            Some(false) => {
+                // Struck, but no stored source still matches the condemned
+                // generation: the fingerprint healed the verdict. Clear the
+                // stale strike row too, strike-only and re-checked under the
+                // store lock, so display and fetch eligibility agree. This
+                // observes a heal, it does not cause one, so it also runs on
+                // a store-only pass; a row under another collector's lease is
+                // left to it (empty `claims`).
+                if let Some(identity) = identities.get(num) {
+                    let one: Identities = HashMap::from([(num.clone(), identity.clone())]);
+                    let expected = HashMap::from([(num.clone(), entry.struck_fingerprint.clone())]);
+                    if app.usage.clear_dead_token_ex(&one, true, Some(&expected), Some(&HashMap::new()), now).is_ok() {
+                        entries = app.usage.entries(&identities, &inputs.models, now);
+                    }
+                }
+            }
         }
     }
-    // A store-only pass is strictly read-only.
+    // A session login taken up above was saved by this pass, which no
+    // store-only pass does.
     if !healed.is_empty() && !matches!(scope, Scope::None) && app.usage.clear_dead_token(&healed).is_ok() {
         entries = app.usage.entries(&identities, &inputs.models, now);
     }
@@ -549,7 +658,7 @@ pub fn collect_accounts(
         })
         .cloned()
         .collect();
-    let claims = app.usage.reserve(&requested, &identities, mode, &HashSet::new(), now).unwrap_or_else(|e| {
+    let claims = app.usage.reserve(&requested, &identities, mode, &relogged, now).unwrap_or_else(|e| {
         log::warn(format!("Could not reserve usage fetches: {e}"));
         HashMap::new()
     });
@@ -659,12 +768,153 @@ pub fn collect_accounts(
                 sentinels.insert(num.clone(), SENTINEL_RELOGIN.into());
             }
         }
+        // A fetch that just returned invalid_grant advances the strike to
+        // the threshold, which the pre-fetch scan could not see: surface
+        // "re-login needed" in this pass. A `None` verdict (unreadable
+        // backup on a struck active slot) sets no sentinel.
+        for num in &accepted {
+            let Some(entry) = entries.get(num) else { continue };
+            if entry.auth_dead_strikes < usage_store::AUTH_DEAD_STRIKES {
+                continue;
+            }
+            let creds_now = stored.get(num).map(String::as_str).unwrap_or("");
+            let is_active = Some(num) == active_num.as_ref();
+            if entry_token_dead(app, entry, num, &roster.email(num), creds_now, is_active, active_degraded)
+                == Some(true)
+            {
+                sentinels.insert(num.clone(), SENTINEL_RELOGIN.into());
+            }
+        }
+        // A re-logged slot with no recorded attempt this pass (not due, in
+        // backoff, another collector's lease) is still quarantined.
+        for num in relogged.difference(&accepted) {
+            sentinels.insert(num.clone(), SENTINEL_RELOGIN.into());
+        }
+    } else {
+        for num in &relogged {
+            sentinels.insert(num.clone(), SENTINEL_RELOGIN.into());
+        }
     }
 
     for (num, sentinel) in sentinels {
         entries.entry(num).or_default().sentinel = Some(sentinel);
     }
     Collected { entries, active_num, stored, plans: plan_table, taken_at: timefmt::now_epoch() }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::keychain::DirKeychain;
+    use crate::paths::DataPaths;
+    use crate::platform::Platform;
+    use crate::settings::Settings;
+    use crate::store::CredentialStore;
+    use crate::usage_store::UsageStore;
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    fn cred(name: &str) -> String {
+        json!({"claudeAiOauth": {
+            "accessToken": format!("sk-{name}"), "refreshToken": format!("rt-{name}"),
+            "expiresAt": 9999999999000_i64}})
+        .to_string()
+    }
+
+    fn app_at(root: &Path, platform: Platform) -> App {
+        let paths = DataPaths::new(root.join("data"));
+        fs::create_dir_all(&paths.root).unwrap();
+        App {
+            platform,
+            store: CredentialStore::new(platform, paths.clone(), Box::new(DirKeychain::new(&root.join("kc")))),
+            usage: UsageStore::new(&paths.cache_dir),
+            settings: Settings::load(&paths.root),
+            paths,
+            verdicts: Default::default(),
+            session_login_looks: Default::default(),
+            ignored_logins: Default::default(),
+        }
+    }
+
+    fn struck_on(credentials: &str) -> UsageEntry {
+        UsageEntry {
+            auth_dead_strikes: usage_store::AUTH_DEAD_STRIKES,
+            struck_fingerprint: creds::credential_fingerprint(credentials),
+            ..UsageEntry::default()
+        }
+    }
+
+    #[test]
+    fn an_unreadable_backup_cannot_determine_the_verdict() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app_at(root.path(), Platform::MacOs);
+        app.store.write_backup("2", "b@example.com", &cred("old")).unwrap();
+        fs::write(root.path().join("kc/LOCKED"), "").unwrap();
+        assert_eq!(app.store.read_backup_ex("2", "b@example.com"), (String::new(), true));
+        let entry = struck_on(&cred("old"));
+        assert_eq!(entry_token_dead(&app, &entry, "2", "b@example.com", &cred("live"), true, false), None);
+    }
+
+    #[test]
+    fn a_degraded_read_leaves_the_verdict_to_the_backup() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app_at(root.path(), Platform::MacOs);
+        // The degraded read serves the struck generation while the backup
+        // holds a new one: nothing examined can confirm or heal.
+        app.store.write_backup("2", "b@example.com", &cred("new")).unwrap();
+        let entry = struck_on(&cred("old"));
+        assert_eq!(entry_token_dead(&app, &entry, "2", "b@example.com", &cred("old"), true, true), None);
+        // The flag says nothing about an idle slot's backup.
+        assert_eq!(entry_token_dead(&app, &entry, "2", "b@example.com", &cred("new"), false, true), Some(false));
+        // A backup still holding the struck generation confirms on its own.
+        app.store.write_backup("2", "b@example.com", &cred("old")).unwrap();
+        assert_eq!(entry_token_dead(&app, &entry, "2", "b@example.com", &cred("old"), true, true), Some(true));
+    }
+
+    #[test]
+    fn an_empty_live_credential_does_not_confirm_a_strike() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app_at(root.path(), Platform::MacOs);
+        app.store.write_backup("2", "b@example.com", &cred("new")).unwrap();
+        let entry = struck_on(&cred("old"));
+        assert_eq!(entry_token_dead(&app, &entry, "2", "b@example.com", "", true, false), Some(false));
+        // With no stored source at all, the strike count answers.
+        app.store.delete_backup("2", "b@example.com");
+        assert_eq!(entry_token_dead(&app, &entry, "2", "b@example.com", "", true, false), Some(true));
+    }
+
+    #[test]
+    fn a_store_only_pass_heals_the_strike_and_keeps_the_backoff() {
+        let root = tempfile::tempdir().unwrap();
+        let app = app_at(root.path(), Platform::Linux);
+        let mut roster = Roster::empty();
+        roster.set_sequence(vec![2]);
+        roster
+            .accounts_mut()
+            .insert("2".into(), json!({"email": "b@example.com", "uuid": "u2", "organizationUuid": ""}));
+        app.store.write_backup("2", "b@example.com", &cred("old")).unwrap();
+        let ids: Identities = HashMap::from([("2".to_string(), ("b@example.com".to_string(), String::new()))]);
+        let now = timefmt::now_epoch();
+        let claims = app.usage.reserve(&["2".to_string()], &ids, ReserveMode::OnDemand, &HashSet::new(), now).unwrap();
+        let mut dead = FetchRecord::error("invalid_grant");
+        dead.struck_fp = creds::credential_fingerprint(&cred("old"));
+        dead.retry_after_s = Some(1800.0);
+        app.usage.record(&HashMap::from([("2".to_string(), dead)]), &ids, &claims, &HashMap::new(), now).unwrap();
+        let deadline = app.usage.entries(&ids, &[], now)["2"].backoff_until;
+        assert!(deadline.is_some());
+
+        // The login was replaced elsewhere; a store-only pass observes it.
+        app.store.write_backup("2", "b@example.com", &cred("new")).unwrap();
+        let inputs = poll_inputs(&app, &roster);
+        let collected =
+            collect_accounts(&app, &roster, vec!["2".to_string()], &Scope::None, ReserveMode::OnDemand, &inputs, None);
+        assert_ne!(collected.entry("2").sentinel.as_deref(), Some(SENTINEL_RELOGIN));
+        let row = &app.usage.entries(&ids, &[], timefmt::now_epoch())["2"];
+        assert_eq!(row.auth_dead_strikes, 0);
+        assert_eq!(row.backoff_until, deadline);
+        assert_eq!(row.last_error.as_deref(), Some("invalid_grant"));
+    }
 }
 
 /// The decision value of every account: the map switch strategies and the

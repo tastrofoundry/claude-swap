@@ -598,8 +598,31 @@ impl UsageStore {
 
     /// Lift a slot’s quarantine when its login is replaced.
     pub fn clear_dead_token(&self, identities: &Identities) -> Result<()> {
+        self.clear_dead_token_ex(identities, false, None, None, crate::timefmt::now_epoch()).map(|_| ())
+    }
+
+    /// [`clear_dead_token`](Self::clear_dead_token) with the collector's
+    /// guards. `strike_only` keeps `consecutiveFailures`/`lastError`/
+    /// `backoffUntil`: a fingerprint that stopped matching is no evidence
+    /// the server's 429 throttle lifted. `expected_fingerprints` re-checks
+    /// `struckFingerprint` under this method's lock against what a lock-free
+    /// read saw; a row that no longer matches is left alone. Without
+    /// `claims` the row's lease goes with the strike (the caller replaced
+    /// the credential itself); with `claims`, a named slot clears only while
+    /// that lease is still its row's (and keeps it), and any other slot
+    /// clears only while it still carries a strike and no live lease.
+    /// Returns the slots cleared.
+    pub fn clear_dead_token_ex(
+        &self,
+        identities: &Identities,
+        strike_only: bool,
+        expected_fingerprints: Option<&std::collections::HashMap<String, Option<String>>>,
+        claims: Option<&std::collections::HashMap<String, String>>,
+        now: f64,
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut cleared = std::collections::HashSet::new();
         if identities.is_empty() || !self.file().exists() {
-            return Ok(());
+            return Ok(cleared);
         }
         let _lock = self.lock()?;
         let mut accounts = self.read_accounts();
@@ -609,18 +632,53 @@ impl UsageStore {
             if !row_matches(row, identity) {
                 continue;
             }
-            row.insert("authDeadStrikes".into(), json!(0));
-            for key in ["struckFingerprint", "lastError", "backoffUntil", "claimId"] {
-                row.insert(key.into(), Value::Null);
+            if let Some(expected) = expected_fingerprints {
+                let want = expected.get(num).cloned().unwrap_or(None);
+                if s(row, "struckFingerprint") != want {
+                    continue; // the row moved since the caller's lock-free read
+                }
             }
-            row.insert("consecutiveFailures".into(), json!(0));
-            row.insert("claimUntil".into(), json!(0.0));
+            match claims {
+                None => {
+                    row.insert("claimId".into(), Value::Null);
+                    row.insert("claimUntil".into(), json!(0.0));
+                }
+                Some(map) if map.contains_key(num) => {
+                    if s(row, "claimId").as_deref() != map.get(num).map(String::as_str) {
+                        continue;
+                    }
+                }
+                Some(_) => {
+                    if i(row, "authDeadStrikes") == 0 || live_claim(row, now) {
+                        continue;
+                    }
+                }
+            }
+            // Only a struck row speaks: every re-login and add calls this on
+            // unstruck rows, and a line per call would bury the transitions.
+            // Store-fact wording: this method never reads a credential, so it
+            // claims no comparison it did not make.
+            if i(row, "authDeadStrikes") >= AUTH_DEAD_STRIKES {
+                crate::log::info(format!(
+                    "Account {num} ({}) is out of quarantine: its dead-token strike was cleared, \
+                     so it can be fetched again once any backoff ends.",
+                    identity.0
+                ));
+            }
+            cleared.insert(num.clone());
+            row.insert("authDeadStrikes".into(), json!(0));
+            row.insert("struckFingerprint".into(), Value::Null);
+            if !strike_only {
+                row.insert("consecutiveFailures".into(), json!(0));
+                row.insert("lastError".into(), Value::Null);
+                row.insert("backoffUntil".into(), Value::Null);
+            }
             changed = true;
         }
         if changed {
             self.write_accounts(accounts)?;
         }
-        Ok(())
+        Ok(cleared)
     }
 
     /// Pull a slot's next poll earlier (never later): used when an account
@@ -1059,6 +1117,66 @@ mod tests {
         assert!(reserve_one(&store, ReserveMode::Urgent, now + 4000.0).is_empty());
         store.clear_dead_token(&ids()).unwrap();
         assert_eq!(reserve_one(&store, ReserveMode::Urgent, now + 4000.0).len(), 1);
+    }
+
+    #[test]
+    fn a_strike_only_clear_keeps_the_backoff_and_rechecks_the_fingerprint() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        let claims = reserve_one(&store, ReserveMode::OnDemand, now);
+        let mut dead = FetchRecord::error("invalid_grant");
+        dead.struck_fp = Some("sha256:aaa".into());
+        dead.retry_after_s = Some(1800.0);
+        store.record(&HashMap::from([("1".to_string(), dead)]), &ids(), &claims, &HashMap::new(), now).unwrap();
+        let deadline = store.entries(&ids(), &[], now)["1"].backoff_until;
+        assert!(deadline.is_some());
+
+        // The row moved since the caller's lock-free read: left alone.
+        let moved = HashMap::from([("1".to_string(), Some("sha256:concurrent".to_string()))]);
+        let cleared =
+            store.clear_dead_token_ex(&ids(), true, Some(&moved), Some(&HashMap::new()), now + 4000.0).unwrap();
+        assert!(cleared.is_empty());
+        assert!(store.entries(&ids(), &[], now + 4000.0)["1"].token_dead(Some("sha256:aaa")));
+
+        let expected = HashMap::from([("1".to_string(), Some("sha256:aaa".to_string()))]);
+        let cleared =
+            store.clear_dead_token_ex(&ids(), true, Some(&expected), Some(&HashMap::new()), now + 4000.0).unwrap();
+        assert!(cleared.contains("1"));
+        let entry = &store.entries(&ids(), &[], now + 4000.0)["1"];
+        assert_eq!(entry.auth_dead_strikes, 0);
+        assert_eq!(entry.backoff_until, deadline);
+        assert_eq!(entry.last_error.as_deref(), Some("invalid_grant"));
+    }
+
+    #[test]
+    fn a_collector_clear_leaves_a_leased_row_to_its_holder() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = UsageStore::new(dir.path());
+        let now = 1_000_000.0;
+        let claims = reserve_one(&store, ReserveMode::OnDemand, now);
+        let mut dead = FetchRecord::error("invalid_grant");
+        dead.struck_fp = Some("sha256:aaa".into());
+        store.record(&HashMap::from([("1".to_string(), dead)]), &ids(), &claims, &HashMap::new(), now).unwrap();
+        // Another collector leases the struck row (a re-logged slot).
+        let lease = store
+            .reserve(
+                &["1".to_string()],
+                &ids(),
+                ReserveMode::Urgent,
+                &std::collections::HashSet::from(["1".to_string()]),
+                now + 4000.0,
+            )
+            .unwrap();
+        assert_eq!(lease.len(), 1);
+
+        let cleared = store.clear_dead_token_ex(&ids(), true, None, Some(&HashMap::new()), now + 4000.0).unwrap();
+        assert!(cleared.is_empty(), "a leased row is the holder's to clear");
+
+        // The holder itself clears, and keeps its lease for its fetch.
+        let cleared = store.clear_dead_token_ex(&ids(), true, None, Some(&lease), now + 4000.0).unwrap();
+        assert!(cleared.contains("1"));
+        assert!(store.entries(&ids(), &[], now + 4000.0)["1"].live_claim);
     }
 
     #[test]
