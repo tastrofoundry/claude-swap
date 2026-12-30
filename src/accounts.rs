@@ -1198,6 +1198,13 @@ fn relocate_session(app: &App, from: &str, to: &str, email: &str) {
     }
 }
 
+/// Exchange two slots' stored logins and records. Auto-switch quarantine
+/// entries key on the slot number and are not moved here: the engine's
+/// next pass carries each bar to the slot its account moved to. It releases
+/// a bar when no slot, or more than one, can be named as its account's (a
+/// dead account is then caught again by freshen-before-activate), or when
+/// the stored login has been replaced (for an identity conflict, by one of
+/// the slot's own account).
 fn swap_locked(app: &App, roster: &mut Roster, a: &str, b: &str) -> Result<()> {
     // Adoption may update a profile. Check both slots before touching either.
     for num in [a, b] {

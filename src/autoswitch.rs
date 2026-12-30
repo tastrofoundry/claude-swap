@@ -448,8 +448,13 @@ impl<'a> Engine<'a> {
         // The freshen's own record wins: the store may be unreadable now,
         // or hold the spent login while the refused one sits in the stash.
         let fingerprint = fingerprint.or_else(|| self.stored_fingerprint(roster, num));
+        // `roster` is the tick's migrated roster, read before the state
+        // lock below: a pre-org row's backfilled organization is already in
+        // it, so the account does not read as moved on a later pass. An
+        // address alone is not an account (a personal and an organization
+        // slot can share one); a record on disk may lack this key.
         let mut entry = json!({
-            "email": email, "reason": reason, "at": timefmt::timestamp(), "refreshTokenFingerprint": fingerprint,
+            "email": email, "organizationUuid": roster.org_uuid(num), "reason": reason, "at": timefmt::timestamp(), "refreshTokenFingerprint": fingerprint,
         });
         if let Some(set_aside) = set_aside {
             if let Some(obj) = entry.as_object_mut() {
@@ -471,38 +476,157 @@ impl<'a> Engine<'a> {
         self.emit("account-quarantined", fields);
     }
 
+    /// Whether the login in a slot set aside for an identity conflict is
+    /// the slot's own account, judged locally from the ids the login
+    /// carries. `Some(false)`: they name another account. `None`: not
+    /// shown — judged again at a later tick, never released on a guess.
+    fn holds_own_login(&self, roster: &Roster, num: &str, creds: &str) -> Option<bool> {
+        if creds.is_empty() {
+            return None;
+        }
+        let Some(data) = creds::extract_oauth_data(creds) else {
+            // An API-key slot holds a bare key. Anything else is not a login.
+            return if roster.is_api_key(num) { Some(true) } else { None };
+        };
+        let token = |key: &str| data.get(key).and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+        if !token("refreshToken") {
+            // A person stored it: no renewal makes one. Both empty is no login.
+            return if token("accessToken") { Some(true) } else { None };
+        }
+        let (account, org) = creds::login_account_ids(creds)?;
+        // One account has one uuid in every organisation, so ids naming no
+        // organization do not settle a slot that records one.
+        if org.is_empty() && !roster.org_uuid(num).is_empty() {
+            return None;
+        }
+        roster.login_ids_fit(num, &account, &org)
+    }
+
     /// Return quarantined accounts to rotation once their credential (or
-    /// the account in the slot) has been replaced.
+    /// the account in the slot) has been replaced. A changed refresh-token
+    /// fingerprint means the dead lineage is gone; an identity conflict
+    /// needs a login of the slot's own account, because the refused login
+    /// works and a renewal changes its fingerprint too. A bar whose
+    /// account moved to another slot (`swap`, `move`) is moved there with
+    /// it.
     fn release_recovered_quarantines(&self, roster: &Roster, state: &Object) {
         let Some(quarantine) = state.get("quarantine").and_then(Value::as_object) else { return };
-        let mut released: Vec<(String, String, &str)> = Vec::new();
-        for (num, entry) in quarantine {
-            let stored_email = entry.get("email").and_then(Value::as_str).unwrap_or("");
-            let email = roster.email(num);
-            if email.is_empty() || email != stored_email {
-                released.push((num.clone(), stored_email.to_string(), "account-replaced"));
-            } else if self.stored_fingerprint(roster, num).is_some_and(|fp| {
-                let recorded = entry.get("refreshTokenFingerprint").and_then(Value::as_str);
-                let set_aside = entry.get("setAsideFingerprint").and_then(Value::as_str);
-                // Still a refused login — the one in the slot, or the
-                // set-aside one since adopted into it — stays quarantined.
-                Some(fp.as_str()) != recorded && Some(fp.as_str()) != set_aside.or(recorded)
-            }) {
-                released.push((num.clone(), email, "credentials-replaced"));
-            }
-        }
-        if released.is_empty() {
+        if quarantine.is_empty() {
             return;
         }
-        let nums: Vec<String> = released.iter().map(|r| r.0.clone()).collect();
+        let identity = |num: &str| roster.has(num).then(|| (roster.email(num), roster.org_uuid(num)));
+        let recorded = |entry: &Value| {
+            (
+                entry.get("email").and_then(Value::as_str).unwrap_or("").to_string(),
+                match entry.get("organizationUuid") {
+                    Some(Value::String(s)) => Some(s.clone()),
+                    _ => None,
+                },
+            )
+        };
+        // A record with no organization can only match on the address.
+        let is_recorded = |now: &Option<(String, String)>, rec: &(String, Option<String>)| -> bool {
+            let Some(now) = now else { return false };
+            if rec.0.is_empty() {
+                return false;
+            }
+            match &rec.1 {
+                None => now.0 == rec.0,
+                Some(org) => now.0 == rec.0 && &now.1 == org,
+            }
+        };
+        let mut to_release: Vec<(String, Value, String, &str)> = Vec::new();
+        let mut to_rekey: Vec<(String, Value, String)> = Vec::new();
+        let mut refused: Vec<(String, Value, Option<String>)> = Vec::new();
+        for (num, entry) in quarantine {
+            let account = recorded(entry);
+            let barred_email = account.0.clone();
+            if !is_recorded(&identity(num), &account) {
+                // Swap and move take the login to another slot, so a release
+                // here would put a refused login back in rotation unchecked.
+                // Carry only to the one slot that holds the account: two is
+                // a guess. A record with no organization names an address,
+                // not an account, so it is never carried.
+                let elsewhere: Vec<String> = if account.1.is_none() {
+                    Vec::new()
+                } else {
+                    roster.numbers().into_iter().filter(|n| is_recorded(&identity(n), &account)).collect()
+                };
+                if !barred_email.is_empty() && elsewhere.len() == 1 {
+                    to_rekey.push((num.clone(), entry.clone(), elsewhere.into_iter().next().unwrap()));
+                    continue;
+                }
+                to_release.push((num.clone(), entry.clone(), barred_email, "account-replaced"));
+                continue;
+            }
+            // A failed read is not a new login: judge nothing from it.
+            let (creds, unreadable) = self.app.store.read_backup_ex(num, &barred_email);
+            if unreadable {
+                continue;
+            }
+            let fingerprint = if creds.is_empty() { None } else { creds::credential_fingerprint(&creds) };
+            let recorded_fp = entry.get("refreshTokenFingerprint").and_then(Value::as_str);
+            let set_aside = entry.get("setAsideFingerprint").and_then(Value::as_str).or(recorded_fp);
+            // Still a refused login — the one in the slot, or the set-aside
+            // one since adopted into it — or none either time.
+            if fingerprint.as_deref() == recorded_fp || fingerprint.as_deref() == set_aside {
+                continue;
+            }
+            if entry.get("reason").and_then(Value::as_str) == Some("identity-conflict") {
+                match self.holds_own_login(roster, num, &creds) {
+                    Some(true) => {}
+                    Some(false) => {
+                        refused.push((num.clone(), entry.clone(), fingerprint));
+                        continue;
+                    }
+                    None => continue,
+                }
+            }
+            to_release.push((num.clone(), entry.clone(), barred_email, "credentials-replaced"));
+        }
+        if to_release.is_empty() && to_rekey.is_empty() && refused.is_empty() {
+            return;
+        }
+        let mut released: Vec<(String, String, &str)> = Vec::new();
         let _ = self.update_state(|state| {
-            if let Some(Value::Object(q)) = state.get_mut("quarantine") {
-                for num in &nums {
-                    q.remove(num);
+            let empty = {
+                let Some(Value::Object(q)) = state.get_mut("quarantine") else { return };
+                // Only an entry still the one judged: judging can take time,
+                // and another engine may act meanwhile. Releases first: a
+                // released slot can be a carry target.
+                for (num, entry, email, reason) in &to_release {
+                    if q.get(num) == Some(entry) {
+                        q.remove(num);
+                        released.push((num.clone(), email.clone(), *reason));
+                    }
                 }
-                if q.is_empty() {
-                    state.remove("quarantine");
+                // Pop every source before writing a target: two slots that
+                // exchanged are each other's target.
+                let mut carried: HashMap<String, Value> = HashMap::new();
+                for (num, entry, target) in &to_rekey {
+                    if q.get(num) == Some(entry) {
+                        if let Some(record) = q.remove(num) {
+                            carried.insert(target.clone(), record);
+                        }
+                    }
                 }
+                // A slot's own record wins over a carried one.
+                for (target, record) in carried {
+                    q.entry(target).or_insert(record);
+                }
+                for (num, entry, fingerprint) in &refused {
+                    if q.get(num) == Some(entry) {
+                        let mut updated = entry.clone();
+                        if let Some(obj) = updated.as_object_mut() {
+                            obj.insert("refreshTokenFingerprint".into(), json!(fingerprint));
+                        }
+                        q.insert(num.clone(), updated);
+                    }
+                }
+                q.is_empty()
+            };
+            if empty {
+                state.remove("quarantine");
             }
         });
         for (num, email, reason) in released {
@@ -2331,6 +2455,120 @@ mod tests {
         app.write_account_credentials("2", "b@example.com", &login("2b")).unwrap();
         engine.release_recovered_quarantines(&roster, &engine.read_state());
         assert!(engine.read_state().get("quarantine").is_none(), "{:?}", engine.read_state());
+    }
+
+    fn roster_of(rows: &[(&str, &str, &str, &str)]) -> Roster {
+        let mut roster = Roster::empty();
+        for (num, email, org, uuid) in rows {
+            roster
+                .accounts_mut()
+                .insert(num.to_string(), json!({"email": email, "uuid": uuid, "organizationUuid": org}));
+        }
+        roster
+    }
+
+    fn bar_on(engine: &Engine, num: &str, entry: Value) {
+        let key = num.to_string();
+        engine
+            .update_state(|state| {
+                let mut q = state.get("quarantine").and_then(Value::as_object).cloned().unwrap_or_default();
+                q.insert(key, entry);
+                state.insert("quarantine".into(), Value::Object(q));
+            })
+            .unwrap();
+    }
+
+    fn bar_entry(email: &str, org: Option<&str>, fp: &str) -> Value {
+        let mut entry = json!({
+            "email": email, "reason": "invalid_grant", "at": "2026-01-01T00:00:00Z",
+            "refreshTokenFingerprint": fp,
+        });
+        if let Some(org) = org {
+            entry.as_object_mut().unwrap().insert("organizationUuid".into(), json!(org));
+        }
+        entry
+    }
+
+    #[test]
+    fn a_swap_carries_the_bar_to_the_accounts_new_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let engine = engine_with(&app, "best");
+        let before = roster_of(&[("2", "b@example.com", "org-b", "uuid-2"), ("3", "c@example.com", "org-c", "uuid-3")]);
+        let fp = creds::credential_fingerprint(&login("2"));
+        engine.quarantine(&before, "2", "invalid_grant", fp.clone(), None);
+        assert_eq!(engine.read_state()["quarantine"]["2"]["organizationUuid"], "org-b");
+
+        let after = roster_of(&[("2", "c@example.com", "org-c", "uuid-3"), ("3", "b@example.com", "org-b", "uuid-2")]);
+        engine.release_recovered_quarantines(&after, &engine.read_state());
+        let q = &engine.read_state()["quarantine"];
+        assert!(q.get("2").is_none(), "{q}");
+        assert_eq!(q["3"]["email"], "b@example.com");
+        assert_eq!(q["3"]["refreshTokenFingerprint"], json!(fp.unwrap()));
+    }
+
+    #[test]
+    fn two_barred_slots_that_exchanged_keep_both_bars() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let engine = engine_with(&app, "best");
+        let before = roster_of(&[("2", "b@example.com", "org-b", "uuid-2"), ("3", "c@example.com", "org-c", "uuid-3")]);
+        engine.quarantine(&before, "2", "invalid_grant", creds::credential_fingerprint(&login("2")), None);
+        engine.quarantine(&before, "3", "invalid_grant", creds::credential_fingerprint(&login("3")), None);
+
+        let after = roster_of(&[("2", "c@example.com", "org-c", "uuid-3"), ("3", "b@example.com", "org-b", "uuid-2")]);
+        // The same decision made twice, from the one snapshot, keeps both:
+        // the second settle finds neither source still holding the entry it
+        // judged and leaves the carried bars alone.
+        let snapshot = engine.read_state();
+        engine.release_recovered_quarantines(&after, &snapshot);
+        engine.release_recovered_quarantines(&after, &snapshot);
+        let q = &engine.read_state()["quarantine"];
+        assert_eq!(q["2"]["email"], "c@example.com", "{q}");
+        assert_eq!(q["3"]["email"], "b@example.com", "{q}");
+    }
+
+    #[test]
+    fn a_slots_own_record_wins_over_a_carried_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let engine = engine_with(&app, "best");
+        let own = login("own");
+        let roster = roster_of(&[("2", "c@example.com", "org-c", "uuid-3"), ("3", "b@example.com", "org-b", "uuid-2")]);
+        app.write_account_credentials("3", "b@example.com", &own).unwrap();
+        bar_on(&engine, "3", bar_entry("b@example.com", Some("org-b"), &creds::credential_fingerprint(&own).unwrap()));
+        bar_on(&engine, "2", bar_entry("b@example.com", Some("org-b"), "sha256:carried"));
+        engine.release_recovered_quarantines(&roster, &engine.read_state());
+        let q = &engine.read_state()["quarantine"];
+        assert!(q.get("2").is_none(), "{q}");
+        assert_eq!(q["3"]["refreshTokenFingerprint"], json!(creds::credential_fingerprint(&own).unwrap()));
+    }
+
+    #[test]
+    fn a_legacy_record_is_released_not_carried() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let engine = engine_with(&app, "best");
+        bar_on(&engine, "2", bar_entry("b@example.com", None, "sha256:old"));
+        let after = roster_of(&[("2", "c@example.com", "org-c", "uuid-3"), ("3", "b@example.com", "org-b", "uuid-2")]);
+        engine.release_recovered_quarantines(&after, &engine.read_state());
+        assert!(engine.read_state().get("quarantine").is_none(), "{:?}", engine.read_state());
+    }
+
+    #[test]
+    fn a_release_does_not_eat_a_bar_carried_onto_the_same_slot() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = test_app(dir.path());
+        let engine = engine_with(&app, "best");
+        // Slot 2's bar is for an account no slot holds (released); slot 3's
+        // bar is for the account slot 2 now holds (carried onto it).
+        bar_on(&engine, "2", bar_entry("gone@example.com", Some("org-g"), "sha256:gone"));
+        bar_on(&engine, "3", bar_entry("b@example.com", Some("org-b"), "sha256:kept"));
+        let after = roster_of(&[("2", "b@example.com", "org-b", "uuid-2"), ("3", "c@example.com", "org-c", "uuid-3")]);
+        engine.release_recovered_quarantines(&after, &engine.read_state());
+        let q = &engine.read_state()["quarantine"];
+        assert!(q.get("3").is_none(), "{q}");
+        assert_eq!(q["2"]["refreshTokenFingerprint"], "sha256:kept", "{q}");
     }
 
     #[test]
