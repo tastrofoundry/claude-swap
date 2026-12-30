@@ -460,6 +460,78 @@ pub fn read_session_credentials(store: &CredentialStore, dir: &Path) -> Option<S
     store.read_config_dir_credentials(&dir.display().to_string(), false, None).ok().filter(|c| !c.is_empty())
 }
 
+/// Whether a profile holds a login that seeding it would overwrite.
+///
+/// A login whose tokens are both empty is not one: Claude Code empties them
+/// when a refresh is refused. An unreadable Keychain item may hold one, and
+/// so may a credentials file that cannot be read or is not JSON.
+fn holds_login(store: &CredentialStore, dir: &Path) -> bool {
+    let creds = match store.read_config_dir_credentials(&dir.display().to_string(), true, None) {
+        Ok(c) if !c.is_empty() => c,
+        Ok(_) => match fs::read_to_string(dir.join(".credentials.json")) {
+            Ok(text) => text,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return false,
+            Err(_) => return true,
+        },
+        Err(_) => return true,
+    };
+    if creds.trim().is_empty() {
+        return false;
+    }
+    if serde_json::from_str::<Value>(&creds).is_err() {
+        return true;
+    }
+    let Some(data) = creds::extract_oauth_data(&creds) else { return false };
+    ["accessToken", "refreshToken"].iter().any(|k| data.get(*k).and_then(Value::as_str).is_some_and(|s| !s.is_empty()))
+}
+
+/// Raise when seeding would replace a login a session may be using: another
+/// account's, or the profile's own when the probe did not confirm it. A
+/// session record that cannot be read may be a running session's.
+fn refuse_to_reseed_under_a_session(app: &App, dir: &Path, num: &str, email: &str, org_uuid: &str) -> Result<()> {
+    let (live, unreadable) = scan_live_sessions(dir);
+    if live.is_empty() && unreadable == 0 {
+        return Ok(());
+    }
+    let drifted = identity_drifted(dir, email, org_uuid);
+    if !drifted && !holds_login(&app.store, dir) {
+        return Ok(());
+    }
+    let unconfirmed = "could not be confirmed with `claude auth status`";
+    let pids: Vec<String> = live.iter().map(|s| s.pid.to_string()).collect();
+    let why = if live.is_empty() {
+        let state = if drifted {
+            "its session profile is signed in to another account".to_string()
+        } else {
+            format!("the login in its session profile {unconfirmed}")
+        };
+        format!(
+            "{state}, and {unreadable} session record(s) in it could not be read, so whether a \
+             Claude session still runs there cannot be determined. Nothing in the profile was \
+             changed. Inspect {}/sessions and remove or repair them, then run this again.",
+            dir.display()
+        )
+    } else if drifted {
+        format!(
+            "a Claude session signed in to another account runs in its session profile (PID {}), \
+             so nothing in the profile was changed. Exit it and run this again to sign the \
+             profile in as Account-{num}. cswap does not copy the other account's login out: to \
+             store that account, sign in to it with cswap login.{}",
+            pids.join(", "),
+            session_details(&live)
+        )
+    } else {
+        format!(
+            "a Claude session runs in its session profile (PID {}), and its login {unconfirmed}, \
+             so nothing in the profile was changed. Run this again. Close that instance first \
+             if this repeats.{}",
+            pids.join(", "),
+            session_details(&live)
+        )
+    };
+    Err(Error::Session(format!("Account-{num} ({email}): {why}")))
+}
+
 /// `(email, organizationUuid)` from the profile's own `.claude.json`.
 pub fn read_session_identity(dir: &Path) -> Option<(String, String)> {
     let config = jsonio::read_object_lenient(&dir.join(".claude.json"))?;
@@ -1232,11 +1304,9 @@ fn setup_session(
         sync_sharing(&dir, opts.share, share_history);
         return Ok((dir, num.to_string()));
     }
-    if !quiescent(&dir) {
-        return Err(Error::Session(format!(
-            "Account-{num} has a running session or unreadable session records. Close the session before retrying."
-        )));
-    }
+    // A running session may still hold the backup's refresh token, so a
+    // launch that must leave its profile alone is refused before the POST.
+    refuse_to_reseed_under_a_session(app, &dir, num, email, org_uuid)?;
     // Freshen the stored token before seeding. This spends the backup's
     // refresh grant, so it goes through the consume gate, outside the lock.
     let pre = app.store.read_backup(num, email);
@@ -1326,6 +1396,8 @@ fn setup_session(
             sync_sharing(&dir, opts.share, share_history);
             return Ok((dir, num.to_string()));
         }
+        // A session may have started there since the check above.
+        refuse_to_reseed_under_a_session(app, &dir, num, email, org_uuid)?;
         bootstrap(app, &dir, num, email, org_uuid)?;
         sync_sharing(&dir, opts.share, share_history);
         let mut verdict = session_validity(claude, &dir, email, org_uuid);
@@ -1828,6 +1900,168 @@ mod tests {
         fs::write(dir.join(".credentials.json"), SEED_CREDS).unwrap();
         invalidate_session_credentials(&store, &dir).unwrap();
         assert!(!is_session_stale(&dir));
+    }
+
+    #[test]
+    fn holds_login_knows_an_emptied_login_from_a_held_one() {
+        use crate::platform::Platform;
+        let root = tempfile::tempdir().unwrap();
+        let paths = DataPaths::new(root.path().join("data"));
+        let store = CredentialStore::new(
+            Platform::Linux,
+            paths,
+            Box::new(crate::keychain::DirKeychain::new(&root.path().join("kc"))),
+        );
+        let dir = root.path().join("profile");
+        assert!(!holds_login(&store, &dir), "no profile, no login");
+        fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(".credentials.json");
+        fs::write(&file, "").unwrap();
+        assert!(!holds_login(&store, &dir));
+        fs::write(&file, r#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#).unwrap();
+        assert!(!holds_login(&store, &dir), "both tokens emptied is no login");
+        fs::write(&file, r#"{"claudeAiOauth":{"accessToken":"at-x"}}"#).unwrap();
+        assert!(holds_login(&store, &dir));
+        fs::write(&file, r#"{"claudeAiOauth":{"refreshToken":"rt-x"}}"#).unwrap();
+        assert!(holds_login(&store, &dir));
+        fs::write(&file, "{}").unwrap();
+        assert!(!holds_login(&store, &dir));
+        fs::write(&file, "not json").unwrap();
+        assert!(holds_login(&store, &dir), "unreadable material may hold one");
+    }
+
+    fn live_record(dir: &Path) {
+        let sessions = dir.join("sessions");
+        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("live.json"),
+            json!({"pid": std::process::id(), "sessionId": "s", "cwd": "/work", "entrypoint": "cli"}).to_string(),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn refuse_to_reseed_names_the_running_instance_it_protects() {
+        let root = tempfile::tempdir().unwrap();
+        let app = two_account_app(root.path());
+        let dir = root.path().join("profile");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".credentials.json"), SEED_CREDS).unwrap();
+        fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": "a@x.com", "organizationUuid": "org"}}).to_string(),
+        )
+        .unwrap();
+        live_record(&dir);
+        let err = refuse_to_reseed_under_a_session(&app, &dir, "1", "a@x.com", "org").unwrap_err();
+        assert!(err.message().contains("could not be confirmed with `claude auth status`"), "{}", err.message());
+        assert!(err.message().contains("Close that instance first"), "{}", err.message());
+        assert!(err.message().contains(&format!("PID {}", std::process::id())), "{}", err.message());
+
+        // Signed in to another account inside the session.
+        fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": "other@x.com", "organizationUuid": ""}}).to_string(),
+        )
+        .unwrap();
+        let err = refuse_to_reseed_under_a_session(&app, &dir, "1", "a@x.com", "org").unwrap_err();
+        assert!(err.message().contains("signed in to another account runs"), "{}", err.message());
+
+        // No login held: seeding overwrites nothing, live or not.
+        fs::write(dir.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#).unwrap();
+        fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": "a@x.com", "organizationUuid": "org"}}).to_string(),
+        )
+        .unwrap();
+        assert!(refuse_to_reseed_under_a_session(&app, &dir, "1", "a@x.com", "org").is_ok());
+
+        // Only an unreadable record: it may be a running session's.
+        fs::write(dir.join(".credentials.json"), SEED_CREDS).unwrap();
+        fs::remove_file(dir.join("sessions/live.json")).unwrap();
+        fs::write(dir.join("sessions/bad.json"), "{nope").unwrap();
+        let err = refuse_to_reseed_under_a_session(&app, &dir, "1", "a@x.com", "org").unwrap_err();
+        assert!(err.message().contains("could not be read"), "{}", err.message());
+        assert!(err.message().contains("remove or repair them"), "{}", err.message());
+    }
+
+    /// A stand-in `claude`: signed in only while the profile holds the seed.
+    #[cfg(unix)]
+    fn fake_claude(root: &Path) -> PathBuf {
+        let bin = root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        let script = r#"#!/bin/sh
+dir="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+if [ "$1" = "auth" ] && [ "$2" = "status" ]; then
+  if grep -q "at-seed" "$dir/.credentials.json" 2>/dev/null; then
+    email=$(grep -o '"emailAddress": *"[^"]*"' "$dir/.claude.json" | head -1 | sed 's/.*: *"\(.*\)"/\1/')
+    printf '{"loggedIn": true, "authMethod": "claude.ai", "email": "%s"}\n' "$email"
+    exit 0
+  fi
+  echo '{"loggedIn": false}'
+  exit 1
+fi
+exit 0
+"#;
+        let path = bin.join("claude");
+        fs::write(&path, script).unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+        path
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_leaves_a_live_profiles_login_alone_when_the_probe_cannot_confirm_it() {
+        let root = tempfile::tempdir().unwrap();
+        let app = two_account_app(root.path());
+        let dir = session_dir(&app.paths, "1", "a@x.com");
+        fs::create_dir_all(&dir).unwrap();
+        let held = r#"{"claudeAiOauth":{"accessToken":"at-live","refreshToken":"rt-live","expiresAt":9999999999000}}"#;
+        fs::write(dir.join(".credentials.json"), held).unwrap();
+        fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": "a@x.com", "organizationUuid": "org"}}).to_string(),
+        )
+        .unwrap();
+        live_record(&dir);
+        let claude = fake_claude(root.path());
+        let opts = RunOptions { share: false, share_history: Some(false), require_session: false };
+        let identity = ("a@x.com".to_string(), "org".to_string());
+        let err = setup_session(&app, &claude, "1", &identity, &opts).unwrap_err();
+        assert!(err.message().contains("could not be confirmed"), "{}", err.message());
+        assert_eq!(fs::read_to_string(dir.join(".credentials.json")).unwrap(), held);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_seeds_a_live_profile_only_when_it_holds_no_login() {
+        let root = tempfile::tempdir().unwrap();
+        let app = two_account_app(root.path());
+        let seed = r#"{"claudeAiOauth":{"accessToken":"at-seed"}}"#;
+        app.store.write_backup("1", "a@x.com", seed).unwrap();
+        app.write_config_backup(
+            "1",
+            "a@x.com",
+            &json!({"oauthAccount": {"emailAddress": "a@x.com", "organizationUuid": "org"}}).to_string(),
+        )
+        .unwrap();
+        let dir = session_dir(&app.paths, "1", "a@x.com");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(".credentials.json"), r#"{"claudeAiOauth":{"accessToken":"","refreshToken":""}}"#).unwrap();
+        fs::write(
+            dir.join(".claude.json"),
+            json!({"oauthAccount": {"emailAddress": "a@x.com", "organizationUuid": "org"}}).to_string(),
+        )
+        .unwrap();
+        live_record(&dir);
+        let claude = fake_claude(root.path());
+        let opts = RunOptions { share: false, share_history: Some(false), require_session: false };
+        let identity = ("a@x.com".to_string(), "org".to_string());
+        let (out, num) = setup_session(&app, &claude, "1", &identity, &opts).unwrap();
+        assert_eq!(num, "1");
+        assert_eq!(out, dir);
+        assert_eq!(fs::read_to_string(dir.join(".credentials.json")).unwrap(), seed);
     }
 
     #[test]
