@@ -58,16 +58,35 @@ const KEYCHAIN_RECHECK_COOLDOWN: Duration = Duration::from_secs(60);
 /// How long a backup read may be served from memory for display and
 /// eligibility purposes. A dashboard or the auto-switch loop would otherwise
 /// spawn `security` for every account on every pass. Below the usage
-/// store's fetch floor, so an account's next fetch always re-reads after a
-/// rotation another process performed.
+/// store's fetch floor, so after a rotation inside another process's fetch
+/// that changes a keychain file, an account's next fetch always re-reads.
+/// The display lags such a change by at most the TTL: an older entry is
+/// served only while no keychain file has changed (see
+/// [`backup_cache_hit_valid`]).
 const BACKUP_READ_CACHE_TTL: Duration = Duration::from_secs(60);
+/// No entry is older than this, changed files or not: a keychain kept
+/// outside `~/Library/Keychains` moves no stamp.
+const BACKUP_READ_CACHE_MAX_AGE: Duration = Duration::from_secs(600);
+
+/// The change mark a cached backup read was taken under: the keychain
+/// stamp and the count of failed Keychain operations, both from before the
+/// read, so a write or a failure during it is not missed.
+type BackupReadMark = (Option<crate::keychain::KeychainStamp>, u64);
+
+/// Whether a cached backup read of `age` may still serve: inside the TTL
+/// always; past it only while nothing has changed since the read (same
+/// stamp, no Keychain operation failed — a lock leaves the files as they
+/// were), and never at or past the maximum age.
+fn backup_cache_hit_valid(age: Duration, mark: &BackupReadMark, read_mark: &BackupReadMark) -> bool {
+    age < BACKUP_READ_CACHE_TTL || (age < BACKUP_READ_CACHE_MAX_AGE && mark.0.is_some() && mark == read_mark)
+}
 
 /// Cached backup reads, valid for one generation of the roster file.
 #[derive(Default)]
 struct BackupReadCache {
     /// `(mtime, length)` of `sequence.json` when the entries were read.
     generation: Option<(std::time::SystemTime, u64)>,
-    entries: std::collections::HashMap<(String, String), (String, Instant)>,
+    entries: std::collections::HashMap<(String, String), (String, Instant, BackupReadMark)>,
 }
 
 /// Collapse `.`/`..` in a `/`-joined spelling without touching the disk, so
@@ -213,6 +232,9 @@ struct KcState {
     disabled_until: Option<Instant>,
     /// An op failed and none has succeeded since.
     op_failed: bool,
+    /// How many ops have failed. Never reset, so a later success cannot
+    /// revive a cached backup read that is past its TTL.
+    failures: u64,
     /// The active OAuth read itself could not reach the Keychain.
     active_read_failed: bool,
     /// What a pin observed about the residual active item: `Some(true)` the
@@ -299,6 +321,7 @@ impl CredentialStore {
             Err(e) => {
                 let mut st = self.st();
                 st.op_failed = true;
+                st.failures = st.failures.wrapping_add(1);
                 st.usable = Some(false);
                 st.disabled_until = Some(Instant::now() + KEYCHAIN_RECHECK_COOLDOWN);
                 Err(e)
@@ -846,21 +869,31 @@ impl CredentialStore {
         }
     }
 
-    /// [`read_backup_ex`](Self::read_backup_ex), served from a short-lived
-    /// cache. For display and eligibility only: anything whose bytes are
-    /// sent, written, activated or compared to decide a write reads fresh.
-    /// Only successful reads are cached, and every roster change (by any
-    /// process) or own backup write drops the cache.
+    /// [`read_backup_ex`](Self::read_backup_ex), served from a per-slot
+    /// cache for [`BACKUP_READ_CACHE_TTL`], and past that, up to
+    /// [`BACKUP_READ_CACHE_MAX_AGE`], while no keychain file has changed
+    /// ([`keychain_stamp`](Self::keychain_stamp)) and no Keychain operation
+    /// has failed since the read (a lock leaves the files as they were).
+    /// For display and eligibility only: anything whose bytes are sent,
+    /// written, activated or compared to decide a write reads fresh. Only
+    /// successful reads are cached (an absent item caches as ""), and every
+    /// roster change (by any process) or own backup write drops the cache.
+    /// A rotation another process performs without touching the registry
+    /// is seen past the TTL if it changed a keychain file, and at the
+    /// maximum age if not; staleness until then only lags the display.
     pub fn read_backup_cached(&self, num: &str, email: &str) -> (String, bool) {
         let key = (num.to_string(), email.to_string());
         let generation = self.roster_generation();
+        // Before the read, so a write or failure during it is not missed.
+        let mark: BackupReadMark = (self.keychain_stamp(), self.st().failures);
+        let now = Instant::now();
         if let Ok(mut cache) = self.backup_cache.lock() {
             if cache.generation != generation {
                 cache.entries.clear();
                 cache.generation = generation;
             }
-            if let Some((value, at)) = cache.entries.get(&key) {
-                if at.elapsed() < BACKUP_READ_CACHE_TTL {
+            if let Some((value, at, read_mark)) = cache.entries.get(&key) {
+                if backup_cache_hit_valid(now.saturating_duration_since(*at), &mark, read_mark) {
                     return (value.clone(), false);
                 }
             }
@@ -869,7 +902,7 @@ impl CredentialStore {
         if !unreadable {
             if let Ok(mut cache) = self.backup_cache.lock() {
                 if cache.generation == generation {
-                    cache.entries.insert(key, (value.clone(), Instant::now()));
+                    cache.entries.insert(key, (value.clone(), now, mark));
                 }
             }
         }
@@ -1459,6 +1492,67 @@ mod tests {
         fs::write(kc_dir.join("LOCKED"), "").unwrap();
         fs::write(&s.paths.sequence_file, "{ }").unwrap();
         assert_eq!(s.read_backup_cached("1", "a@b.co"), (String::new(), true));
+    }
+
+    #[test]
+    fn cache_hit_validity_bounds() {
+        let stamp: crate::keychain::KeychainStamp =
+            (PathBuf::from("/k"), vec![("login.keychain-db".into(), 1, 2, 3, 4)]);
+        let same: BackupReadMark = (Some(stamp.clone()), 0);
+        assert!(backup_cache_hit_valid(Duration::from_secs(59), &(None, 9), &same), "TTL serves regardless");
+        assert!(backup_cache_hit_valid(Duration::from_secs(599), &same, &same));
+        assert!(!backup_cache_hit_valid(Duration::from_secs(600), &same, &same), "the ceiling is hard");
+        assert!(!backup_cache_hit_valid(Duration::from_secs(61), &(None, 0), &same), "no stamp, no extension");
+        assert!(!backup_cache_hit_valid(Duration::from_secs(61), &(Some(stamp), 1), &same), "a failure since ends it");
+    }
+
+    #[test]
+    fn a_cached_read_lives_past_its_ttl_while_the_keychain_is_unchanged() {
+        let dir = tempfile::tempdir().unwrap();
+        let kc_dir = dir.path().join("kc");
+        let stamp_root = dir.path().join("keychains");
+        fs::create_dir_all(&stamp_root).unwrap();
+        fs::write(stamp_root.join("login.keychain-db"), "x").unwrap();
+        let mut s = store(Platform::MacOs, &dir.path().join("data"), &kc_dir);
+        s.set_stamp_root_for_test(stamp_root.clone());
+        fs::create_dir_all(&s.paths.root).unwrap();
+        fs::write(&s.paths.sequence_file, "{}").unwrap();
+        let backdate = |s: &CredentialStore, secs: u64| {
+            let mut cache = s.backup_cache.lock().unwrap();
+            for entry in cache.entries.values_mut() {
+                entry.1 = Instant::now() - Duration::from_secs(secs);
+            }
+        };
+        s.write_backup("1", "a@b.co", "gen1").unwrap();
+        assert_eq!(s.read_backup_cached("1", "a@b.co").0, "gen1");
+        // Another process rotates the item without a keychain file moving
+        // (the fake's files are not the stamped ones): past the TTL the
+        // saved read still serves.
+        DirKeychain::new(&kc_dir).set(SECURITY_SERVICE, "account-1-a@b.co", "gen2").unwrap();
+        backdate(&s, 120);
+        assert_eq!(s.read_backup_cached("1", "a@b.co").0, "gen1");
+        // At the ceiling it reads again.
+        backdate(&s, 600);
+        assert_eq!(s.read_backup_cached("1", "a@b.co").0, "gen2");
+
+        // A changed keychain file does not cut the TTL short...
+        DirKeychain::new(&kc_dir).set(SECURITY_SERVICE, "account-1-a@b.co", "gen3").unwrap();
+        fs::write(stamp_root.join("login.keychain-db"), "changed").unwrap();
+        assert_eq!(s.read_backup_cached("1", "a@b.co").0, "gen2");
+        // ...but past the TTL the moved stamp ends the entry.
+        backdate(&s, 120);
+        assert_eq!(s.read_backup_cached("1", "a@b.co").0, "gen3");
+
+        // A failure since the read ends it too, even after a later success:
+        // a lock leaves the keychain files as they were.
+        DirKeychain::new(&kc_dir).set(SECURITY_SERVICE, "account-1-a@b.co", "gen4").unwrap();
+        backdate(&s, 120);
+        fs::write(kc_dir.join("LOCKED"), "").unwrap();
+        assert_eq!(s.read_backup_ex("1", "a@b.co"), (String::new(), true));
+        fs::remove_file(kc_dir.join("LOCKED")).unwrap();
+        s.st().disabled_until = None;
+        assert_eq!(s.read_backup_ex("1", "a@b.co").0, "gen4", "the later success itself reads fresh");
+        assert_eq!(s.read_backup_cached("1", "a@b.co").0, "gen4", "and the stale entry is not revived");
     }
 
     #[test]
