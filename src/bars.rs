@@ -1398,6 +1398,20 @@ mod tests {
     }
 
     #[test]
+    fn bars_stay_on_the_slim_upstream_glyph_set() {
+        // The bar is one line: heavy fill, heavy half, light track, tick.
+        // Block and shade glyphs (the PR #6 restyle) must never come back:
+        // every cell of every bar, on every palette, is one of these four.
+        for pal in [&DARK, &LIGHT, &BASIC] {
+            for pct in [0.0, 3.0, 39.0, 74.0, 99.0, 100.0] {
+                let plain = bar_cells(Some(pct), 30, false, Some(90.0), pal).plain();
+                assert!(plain.chars().all(|c| "━╸─┃".contains(c)), "{pct}%: {plain}");
+                assert_eq!(plain.chars().count(), 30);
+            }
+        }
+    }
+
+    #[test]
     fn severity_bands() {
         assert_eq!(DARK.severity(None), DARK.muted);
         for (pct, tone) in [
