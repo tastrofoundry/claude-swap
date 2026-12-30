@@ -347,8 +347,7 @@ pub(crate) fn entry_token_dead(
     // either: their fingerprint is `None`, which binds unconditionally.
     // An idle slot's empty backup keeps confirming — there `stored` IS the
     // only source, and nothing is at stake in replacing it.
-    if (!stored.is_empty() || !is_active)
-        && !(is_active && active_read_degraded)
+    if (!is_active || (!stored.is_empty() && !active_read_degraded))
         && entry.token_dead(creds::credential_fingerprint(stored).as_deref())
     {
         return Some(true);
@@ -803,6 +802,13 @@ pub fn collect_accounts(
     Collected { entries, active_num, stored, plans: plan_table, taken_at: timefmt::now_epoch() }
 }
 
+/// The decision value of every account: the map switch strategies and the
+/// auto-switch engine reason over.
+pub fn decisions(collected: &Collected, numbers: &[String]) -> HashMap<String, usage_store::Decision> {
+    let now = collected.taken_at;
+    numbers.iter().map(|n| (n.clone(), collected.entry(n).decision(now))).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -917,11 +923,4 @@ mod tests {
         assert_eq!(row.backoff_until, deadline);
         assert_eq!(row.last_error.as_deref(), Some("invalid_grant"));
     }
-}
-
-/// The decision value of every account: the map switch strategies and the
-/// auto-switch engine reason over.
-pub fn decisions(collected: &Collected, numbers: &[String]) -> HashMap<String, usage_store::Decision> {
-    let now = collected.taken_at;
-    numbers.iter().map(|n| (n.clone(), collected.entry(n).decision(now))).collect()
 }

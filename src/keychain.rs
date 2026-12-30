@@ -146,11 +146,6 @@ pub fn keychain_stamp_at(root: &std::path::Path) -> Option<KeychainStamp> {
     Some((root.to_path_buf(), files))
 }
 
-/// [`keychain_stamp_at`] for the login keychains directory of this user.
-pub fn keychain_stamp() -> Option<KeychainStamp> {
-    keychain_stamp_at(&crate::paths::home_dir().join("Library").join("Keychains"))
-}
-
 /// Run `security` with a hard timeout.
 fn run_security(args: &[&str], stdin: Option<&str>, what: &str) -> KcResult<ProcOutput> {
     let mut command = Command::new(SECURITY);

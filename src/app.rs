@@ -179,7 +179,7 @@ impl App {
         let stamp = self.store_stamp();
         let now = crate::timefmt::now_epoch();
         let invalidations = {
-            let mut cache = self.snapshot_cache.lock().unwrap_or_else(|p| p.into_inner());
+            let cache = self.snapshot_cache.lock().unwrap_or_else(|p| p.into_inner());
             if cache.should_reuse(&stamp, now, store_only) {
                 let mut reused = cache.last.clone().expect("reuse checked a last collect");
                 reused.taken_at = now;
