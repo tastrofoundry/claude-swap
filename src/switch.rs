@@ -711,8 +711,11 @@ pub fn perform_switch(
                 "Account-{target} ({pre_email}) has {who}, and its session profile's credential has \
                  rotated past the stored backup: the backup is a consumed generation, and activating \
                  it would fail with invalid_grant on its first refresh. Exit the session (its \
-                 credential is adopted into the backup once nothing runs against it), or switch to \
-                 another account."
+                 credential is adopted into the backup once nothing runs against it), re-login \
+                 inside the profile ('cswap run {target}', then /login) so its identity is \
+                 rewritten (if that run stops at the profile, sign in again with {}), or switch \
+                 to another account.",
+                session::sign_in_remedy(target, &pre_email)
             )));
         }
         if !pids.is_empty() {
@@ -733,8 +736,11 @@ pub fn perform_switch(
         return Err(Error::Switch(format!(
             "Account-{target} ({pre_email}) has a session profile whose credential has rotated past \
              the stored backup, and it could not be adopted into the backup. The backup is a consumed \
-             generation, and activating it would fail with invalid_grant on its first refresh. Sign \
-             the account in again (cswap login {target}), or switch to another account."
+             generation, and activating it would fail with invalid_grant on its first refresh. \
+             Re-login inside the profile ('cswap run {target}', then /login) so its identity is \
+             rewritten (if that run stops at the profile, sign in again with {}), or switch to \
+             another account.",
+            session::sign_in_remedy(target, &pre_email)
         )));
     }
 

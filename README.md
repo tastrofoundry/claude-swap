@@ -216,6 +216,8 @@ API-key accounts always launch in their own profile. The child process receives 
 
 Sessions use your normal `~/.claude` setup (settings, CLAUDE.md, skills, user-scope MCP servers) and share its chat history, so a conversation started under one account shows up in `--resume` under the others. `--no-share-history` keeps one launch's history to itself.
 
+A session refreshes its own copy of the account's token while it runs; after it exits, the refreshed login is captured back into the account's stored backup before a switch, swap, move or usage check uses it, and a later `cswap run` that has to write the profile again saves that login first. While a session is running, `cswap run` joins its profile only when `claude auth status` confirms the launch's account there; a profile that may hold a login the check cannot confirm — or one signed in to another account — is left exactly as it is.
+
 ### Everything else
 
 ```bash

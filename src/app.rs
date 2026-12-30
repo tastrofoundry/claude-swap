@@ -35,6 +35,46 @@ pub struct LiveIdentity {
 /// inherits its predecessor's verdicts.
 pub type LineageKey = (String, String, String, String, String, String);
 
+/// The floor between two store reads of a store-only display poll while no
+/// tracked stamp has moved. Every read of a macOS store costs `security`
+/// execs that endpoint software scans; the floor also bounds how long a
+/// change the stamps do not track (the live identity in `~/.claude.json`, a
+/// settings file edited in place) goes unnoticed. The pin identity file is
+/// stamped separately: it sits one directory down, so writing it moves none
+/// of the stamped directories.
+pub const STORE_REREAD_S: f64 = 30.0;
+const PIN_DIRNAME: &str = "pin-proxy";
+const PIN_IDENTITY_FILENAME: &str = "pin-identity.json";
+
+/// What the last store read started under: the keychain stamp plus the
+/// plaintext credentials file, the state directories and the pin identity.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StoreStamp {
+    keychain: keychain::KeychainStamp,
+    files: [Option<(u64, i64, i64, u64)>; 5],
+}
+
+/// The last whole-fleet collect a display pass may reuse, with the stamp it
+/// started under. `invalidations` counts forced rereads so one landing
+/// during a collect is not lost.
+#[derive(Default)]
+pub struct SnapshotCache {
+    last: Option<crate::collect::Collected>,
+    stamp: Option<StoreStamp>,
+    read_at: f64,
+    invalidations: u64,
+}
+
+impl SnapshotCache {
+    fn should_reuse(&self, stamp: &Option<StoreStamp>, now: f64, store_only: bool) -> bool {
+        store_only
+            && stamp.is_some()
+            && *stamp == self.stamp
+            && self.last.is_some()
+            && (0.0..STORE_REREAD_S).contains(&(now - self.read_at))
+    }
+}
+
 pub struct App {
     pub platform: Platform,
     pub paths: DataPaths,
@@ -54,6 +94,9 @@ pub struct App {
     /// Fingerprints already logged by
     /// [`log_ignored_degraded_login`](App::log_ignored_degraded_login).
     pub ignored_logins: Mutex<HashSet<Option<String>>>,
+    /// The last display collect and the store stamp it started under, for
+    /// store-only polls that may reuse it (see [`STORE_REREAD_S`]).
+    pub snapshot_cache: Mutex<SnapshotCache>,
 }
 
 impl App {
@@ -86,6 +129,7 @@ impl App {
             verdicts: Mutex::new(HashMap::new()),
             session_login_looks: Mutex::new(HashMap::new()),
             ignored_logins: Mutex::new(HashSet::new()),
+            snapshot_cache: Mutex::new(SnapshotCache::default()),
         })
     }
 
@@ -96,6 +140,62 @@ impl App {
 
     pub fn config_path(&self) -> PathBuf {
         paths::global_config_path()
+    }
+
+    /// The store stamp a display read starts under, or `None` where there
+    /// is no keychain stamp (every poll then reads, as before).
+    pub fn store_stamp(&self) -> Option<StoreStamp> {
+        let keychain = self.store.keychain_stamp()?;
+        let root = &self.paths.root;
+        Some(StoreStamp {
+            keychain,
+            files: [
+                keychain::file_stamp(&paths::credentials_path()),
+                keychain::file_stamp(root),
+                keychain::file_stamp(&self.paths.cache_dir),
+                keychain::file_stamp(&self.paths.credentials_dir),
+                keychain::file_stamp(&root.join(PIN_DIRNAME).join(PIN_IDENTITY_FILENAME)),
+            ],
+        })
+    }
+
+    /// The next display collect reads the store, whatever the stamps say.
+    pub fn invalidate_snapshot(&self) {
+        if let Ok(mut cache) = self.snapshot_cache.lock() {
+            cache.stamp = None;
+            cache.invalidations += 1;
+        }
+    }
+
+    /// The whole-fleet collect behind a display snapshot. A store-only
+    /// poll (`store_only`, the dashboard's cached pass) reuses the last
+    /// collect — retimed to now, so ages stay current — while no tracked
+    /// stamp has moved and [`STORE_REREAD_S`] has not passed; a
+    /// fetch-eligible pass is never skipped and refreshes the cache.
+    /// One-shot commands build a fresh `App`, so for them this always reads.
+    pub fn collect_for_snapshot(&self, roster: &Roster, store_only: bool) -> crate::collect::Collected {
+        use crate::usage_store::ReserveMode;
+        // Before the read: a write during it moves the next stamp.
+        let stamp = self.store_stamp();
+        let now = crate::timefmt::now_epoch();
+        let invalidations = {
+            let cache = self.snapshot_cache.lock().unwrap_or_else(|p| p.into_inner());
+            if cache.should_reuse(&stamp, now, store_only) {
+                let mut reused = cache.last.clone().expect("reuse checked a last collect");
+                reused.taken_at = now;
+                return reused;
+            }
+            cache.invalidations
+        };
+        let inputs = crate::collect::poll_inputs(self, roster);
+        let scope = if store_only { crate::collect::Scope::None } else { crate::collect::Scope::All };
+        let collected = crate::collect::collect(self, roster, &scope, ReserveMode::OnDemand, &inputs);
+        if let Ok(mut cache) = self.snapshot_cache.lock() {
+            cache.stamp = if invalidations != cache.invalidations { None } else { stamp };
+            cache.last = Some(collected.clone());
+            cache.read_at = now;
+        }
+        collected
     }
 
     /// Create the data directories, owner-only.
@@ -800,6 +900,7 @@ mod tests {
             verdicts: std::sync::Mutex::new(HashMap::new()),
             session_login_looks: std::sync::Mutex::new(HashMap::new()),
             ignored_logins: Default::default(),
+            snapshot_cache: Default::default(),
         }
     }
 
@@ -896,6 +997,83 @@ mod tests {
         assert!(app.login_ended(&roster, "2"));
         assert!(!app.login_ended(&roster, "1"));
         assert!(!app.login_ended(&roster, "3"));
+    }
+
+    #[test]
+    fn store_only_reuse_needs_an_unmoved_stamp_inside_the_floor() {
+        let stamp = |size: u64| {
+            Some(StoreStamp {
+                keychain: (PathBuf::from("/k"), vec![("login.keychain-db".into(), 1, 2, 3, size)]),
+                files: [None; 5],
+            })
+        };
+        let cache = SnapshotCache {
+            last: Some(crate::collect::Collected {
+                entries: HashMap::new(),
+                active_num: None,
+                stored: HashMap::new(),
+                plans: Object::new(),
+                taken_at: 1000.0,
+            }),
+            stamp: stamp(1),
+            read_at: 1000.0,
+            invalidations: 0,
+        };
+        assert!(cache.should_reuse(&stamp(1), 1029.0, true));
+        assert!(!cache.should_reuse(&stamp(1), 1030.0, true), "the floor reads again");
+        assert!(!cache.should_reuse(&stamp(1), 999.0, true), "a clock that went back reads again");
+        assert!(!cache.should_reuse(&stamp(2), 1001.0, true), "a moved stamp reads again");
+        assert!(!cache.should_reuse(&None, 1001.0, true), "no stamp reads every poll");
+        assert!(!cache.should_reuse(&stamp(1), 1001.0, false), "a fetch-eligible pass is never skipped");
+    }
+
+    #[test]
+    fn a_store_only_poll_reads_once_until_a_stamp_moves_or_it_is_invalidated() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = test_app(dir.path());
+        // A macOS-shaped keychain directory the stamp can watch.
+        let kc_root = dir.path().join("keychains");
+        std::fs::create_dir_all(&kc_root).unwrap();
+        std::fs::write(kc_root.join("login.keychain-db"), "x").unwrap();
+        app.store.set_stamp_root_for_test(kc_root.clone());
+        app.setup_directories().unwrap();
+        std::fs::create_dir_all(&app.paths.cache_dir).unwrap();
+
+        let mut one = Roster::empty();
+        one.set_sequence(vec![1]);
+        one.accounts_mut().insert("1".into(), json!({"email": "a@x.com", "organizationUuid": ""}));
+        let mut two = Roster::empty();
+        two.set_sequence(vec![1, 2]);
+        two.accounts_mut().insert("1".into(), json!({"email": "a@x.com", "organizationUuid": ""}));
+        two.accounts_mut().insert("2".into(), json!({"email": "b@x.com", "organizationUuid": ""}));
+
+        let first = app.collect_for_snapshot(&one, true);
+        assert_eq!(first.stored.len(), 1);
+        // Inside the floor with nothing moved, the last collect serves —
+        // retimed to now — even for a roster that has since grown.
+        let reused = app.collect_for_snapshot(&two, true);
+        assert_eq!(reused.stored.len(), 1);
+        assert!(reused.taken_at >= first.taken_at);
+
+        app.invalidate_snapshot();
+        assert_eq!(app.collect_for_snapshot(&two, true).stored.len(), 2);
+
+        // A moved keychain stamp reads again.
+        std::fs::write(kc_root.join("login.keychain-db"), "changed").unwrap();
+        assert_eq!(app.collect_for_snapshot(&one, true).stored.len(), 1);
+        assert_eq!(app.collect_for_snapshot(&two, true).stored.len(), 1, "reused again under the new stamp");
+
+        // A rewritten pin identity reads again: it is one directory down,
+        // so writing it moves no stamped directory.
+        let pin = app.paths.root.join("pin-proxy").join("pin-identity.json");
+        std::fs::create_dir_all(pin.parent().unwrap()).unwrap();
+        std::fs::write(&pin, "x").unwrap();
+        assert_eq!(app.collect_for_snapshot(&two, true).stored.len(), 2);
+
+        // Without a keychain stamp every poll reads.
+        std::fs::remove_file(kc_root.join("login.keychain-db")).unwrap();
+        assert_eq!(app.collect_for_snapshot(&one, true).stored.len(), 1);
+        assert_eq!(app.collect_for_snapshot(&two, true).stored.len(), 2);
     }
 
     #[test]

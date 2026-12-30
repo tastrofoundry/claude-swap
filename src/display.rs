@@ -848,7 +848,10 @@ pub(crate) fn snapshot(app: &App, cached: bool, usable_first: bool, dashboard: b
     let Some(roster) = roster_for(app, cached)? else {
         return Ok(json!({"schemaVersion": 1, "activeAccountNumber": null, "accounts": []}));
     };
-    let collected = collect_all(app, &roster, scope_for(cached, Scope::All));
+    // `cached` is the store-only poll: on a long-lived dashboard it reuses
+    // the last collect while the store stamp has not moved (see
+    // `App::collect_for_snapshot`); one-shot commands always read.
+    let collected = app.collect_for_snapshot(&roster, cached);
     let now = collected.taken_at;
     let reported = limitwatch::recorded_hits(&app.paths.root);
     let availability = availability_by_slot(app, &roster, &collected, &reported);
